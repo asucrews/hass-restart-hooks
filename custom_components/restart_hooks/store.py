@@ -53,3 +53,7 @@ class RestartHooksStore:
     async def async_save(self, marker: ShutdownMarker) -> None:
         """Persist the marker."""
         await self._store.async_save(asdict(marker))
+
+    async def async_remove(self) -> None:
+        """Delete the marker, e.g. when the entry is removed."""
+        await self._store.async_remove()
