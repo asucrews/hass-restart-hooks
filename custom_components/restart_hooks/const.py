@@ -18,10 +18,13 @@ CONF_PRE_TOTAL_TIMEOUT: Final = "pre_total_timeout"
 CONF_POST_HOOK_TIMEOUT: Final = "post_hook_timeout"
 
 # Timeout defaults (seconds). The pre-run total leaves 5 s of the shared
-# 20 s Stage 1 shutdown window for other shutdown work.
+# 20 s Stage 1 shutdown window for other shutdown work. Pre timeouts are
+# capped at 15 s: longer values cannot fit the shared window anyway.
 DEFAULT_PRE_HOOK_TIMEOUT: Final = 10.0
 DEFAULT_PRE_TOTAL_TIMEOUT: Final = 15.0
 DEFAULT_POST_HOOK_TIMEOUT: Final = 120.0
+MAX_PRE_HOOK_TIMEOUT: Final = 15.0
+MAX_PRE_TOTAL_TIMEOUT: Final = 15.0
 
 # Marker phases persisted in the Store across restarts.
 PHASE_SHUTTING_DOWN: Final = "shutting_down"

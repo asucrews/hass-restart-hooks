@@ -25,6 +25,8 @@ from .const import (
     DEFAULT_PRE_HOOK_TIMEOUT,
     DEFAULT_PRE_TOTAL_TIMEOUT,
     DOMAIN,
+    MAX_PRE_HOOK_TIMEOUT,
+    MAX_PRE_TOTAL_TIMEOUT,
 )
 
 
@@ -85,7 +87,10 @@ class RestartHooksOptionsFlow(OptionsFlow):
                     ),
                 ): NumberSelector(
                     NumberSelectorConfig(
-                        min=1, max=15, step=1, mode=NumberSelectorMode.BOX
+                        min=1,
+                        max=int(MAX_PRE_HOOK_TIMEOUT),
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
                     )
                 ),
                 vol.Optional(
@@ -97,7 +102,10 @@ class RestartHooksOptionsFlow(OptionsFlow):
                     ),
                 ): NumberSelector(
                     NumberSelectorConfig(
-                        min=1, max=15, step=1, mode=NumberSelectorMode.BOX
+                        min=1,
+                        max=int(MAX_PRE_TOTAL_TIMEOUT),
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
                     )
                 ),
                 vol.Optional(
