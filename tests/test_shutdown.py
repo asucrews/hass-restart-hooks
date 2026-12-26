@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from typing import Any
 from unittest.mock import patch
 
@@ -39,7 +41,13 @@ async def _setup_entry(
                     "sequence": [
                         {"event": "pre_ran", "event_data": {"n": 1}},
                     ]
-                }
+                },
+                "probe_slow": {
+                    "sequence": [
+                        {"delay": {"seconds": 30}},
+                        {"event": "pre_ran", "event_data": {"n": "slow"}},
+                    ]
+                },
             }
         },
     )
@@ -51,12 +59,51 @@ async def _setup_entry(
     return entry
 
 
+def _shutdown_job_names(hass: HomeAssistant) -> list[str]:
+    """Return the names of the registered Stage 1 shutdown jobs."""
+    return [getattr(job.job, "name", "") for job in hass._shutdown_jobs]
+
+
 async def test_shutdown_job_registered(hass: HomeAssistant) -> None:
     """Setup registers the Stage 1 shutdown job (not a STOP listener)."""
     entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
     assert entry is not None
-    names = [getattr(job.job, "name", "") for job in hass._shutdown_jobs]
-    assert "restart_hooks_shutdown" in names
+    assert "restart_hooks_shutdown" in _shutdown_job_names(hass)
+
+
+async def test_reload_keeps_single_shutdown_job(hass: HomeAssistant) -> None:
+    """A reload replaces the shutdown job instead of adding a second one."""
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    assert _shutdown_job_names(hass).count("restart_hooks_shutdown") == 1
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _shutdown_job_names(hass).count("restart_hooks_shutdown") == 1
+
+
+async def test_unload_removes_shutdown_job(hass: HomeAssistant) -> None:
+    """Unloading the entry removes its shutdown job."""
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    assert "restart_hooks_shutdown" in _shutdown_job_names(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert "restart_hooks_shutdown" not in _shutdown_job_names(hass)
+
+
+async def test_reload_runs_hooks_once(hass: HomeAssistant) -> None:
+    """After a reload the hooks run exactly once, not once per setup."""
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data)
+
+    hass.bus.async_listen("pre_ran", _record)
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    assert events == [{"n": 1}]
 
 
 async def test_pre_hooks_run_and_clean_marker_saved_at_final_write(
@@ -126,3 +173,70 @@ async def test_failed_pre_hook_recorded_for_next_startup(
     assert stored is not None
     assert stored.phase == PHASE_CLEAN
     assert [result["status"] for result in stored.pre_results] == ["error", "ok"]
+
+
+async def test_cancelled_job_keeps_partial_results(
+    hass: HomeAssistant,
+) -> None:
+    """A cancelled shutdown job keeps finished hooks, not stale results."""
+    entry = await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.probe_pre", "script.probe_slow"],
+            CONF_PRE_HOOK_TIMEOUT: 60,
+            CONF_PRE_TOTAL_TIMEOUT: 60,
+        },
+    )
+    data = entry.runtime_data
+    data.pre_results = [{"script": "script.stale", "status": "ok"}]
+    task = hass.async_create_task(_async_shutdown_job(hass, entry))
+    for _ in range(200):
+        if len(data.pre_results) == 1:
+            break
+        await asyncio.sleep(0.05)
+    assert len(data.pre_results) == 1
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    await hass.async_block_till_done()
+    assert data.pre_results == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]
+
+
+async def test_save_failure_still_runs_hooks(hass: HomeAssistant) -> None:
+    """A failing Store save must not skip the pre hooks."""
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    with patch.object(
+        entry.runtime_data.store,
+        "async_save",
+        side_effect=OSError("disk full"),
+    ):
+        await _async_shutdown_job(hass, entry)
+        await hass.async_block_till_done()
+    assert entry.runtime_data.pre_results == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]
+
+
+async def test_real_stop_runs_hooks_and_saves_clean(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """End to end: a real hass.async_stop runs the hooks and saves clean."""
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data)
+
+    hass.bus.async_listen("pre_ran", _record)
+    await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    await hass.async_start()
+    await hass.async_block_till_done()
+    await hass.async_stop()
+    assert events == [{"n": 1}]
+    stored = hass_storage["restart_hooks"]["data"]
+    assert stored["phase"] == "clean"
+    assert stored["pre_results"] == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]

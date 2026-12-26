@@ -108,15 +108,15 @@ def _clean_marker(**kwargs: Any) -> ShutdownMarker:
     )
 
 
-async def test_first_install_reports_unclean_without_issue(
+async def test_first_install_reports_first_start_without_issue(
     hass: HomeAssistant,
 ) -> None:
-    """No marker: reason unclean, clean off, running marker saved, no issue."""
+    """No marker: reason first_start, clean unknown, running marker, no issue."""
     await _setup_post_script(hass)
     entry = await _setup_entry(hass)
     data = entry.runtime_data
-    assert data.reason == "unclean"
-    assert data.clean is False
+    assert data.reason == "first_start"
+    assert data.clean is None
     assert data.previous_version is None
     stored = await RestartHooksStore(hass).async_load()
     assert stored is not None
@@ -163,13 +163,13 @@ async def test_started_event_and_post_hook_variables(
     ]
     assert len(started_events) == 1
     event_data = started_events[0]
-    assert event_data["reason"] == "unclean"
-    assert event_data["clean"] is False
+    assert event_data["reason"] == "first_start"
+    assert event_data["clean"] is None
     assert event_data["previous_version"] is None
     assert len(POST_EVENTS) == 1
     assert POST_EVENTS[0] == {
-        "reason": "unclean",
-        "clean": False,
+        "reason": "first_start",
+        "clean": None,
         "previous_version": None,
     }
 
@@ -219,3 +219,37 @@ async def test_startup_runs_when_already_started(hass: HomeAssistant) -> None:
     hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
     await hass.async_block_till_done()
     assert len(POST_EVENTS) == 1
+
+
+async def test_reload_runs_nothing_new(hass: HomeAssistant) -> None:
+    """A reload keeps the reason and does not re-run post hooks or issues."""
+    await _setup_post_script(hass)
+    started_events: list[dict[str, Any]] = []
+
+    @callback
+    def _record_started(event: Event) -> None:
+        started_events.append(dict(event.data))
+
+    hass.bus.async_listen(EVENT_RESTART_HOOKS_STARTED, _record_started)
+    with patch(
+        "custom_components.restart_hooks._async_boot_timestamp",
+        return_value="boot-1",
+    ):
+        entry = await _setup_entry(
+            hass,
+            options={CONF_POST_SCRIPTS: ["script.probe_post"]},
+            marker=_clean_marker(),
+        )
+        await hass.async_block_till_done()
+    assert entry.runtime_data.reason == "restart"
+    assert len(POST_EVENTS) == 1
+    assert len(started_events) == 1
+    POST_EVENTS.clear()
+    started_events.clear()
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.reason == "restart"
+    assert entry.runtime_data.clean is True
+    assert POST_EVENTS == []
+    assert started_events == []
+    assert ir.async_get(hass).issues.get((DOMAIN, "post_probe_post")) is None

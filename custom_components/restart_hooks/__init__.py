@@ -37,6 +37,14 @@ from .store import RestartHooksStore, ShutdownMarker
 
 LOG = logging.getLogger(__name__)
 
+# Set once per HA session when the startup sequence (reason, event, post
+# hooks) has run. Entry reloads reuse the session record instead of running
+# the sequence again.
+_SESSION_STARTUP_DONE = "startup_done"
+_SESSION_DATA = "data"
+
+_boot_warning_logged = False
+
 
 @dataclass
 class RestartHooksData:
@@ -55,33 +63,61 @@ class RestartHooksData:
 type RestartHooksConfigEntry = ConfigEntry[RestartHooksData]
 
 
+def _session(hass: HomeAssistant) -> dict[str, Any]:
+    """Return the per-HA-session record, shared across entry reloads."""
+    record = hass.data.get(DOMAIN)
+    if not isinstance(record, dict):
+        record = {}
+        hass.data[DOMAIN] = record
+    return record
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry) -> bool:
     """Set up Restart Hooks from a config entry."""
-    store = RestartHooksStore(hass)
-    marker = await store.async_load()
-    data = RestartHooksData(store=store, marker=marker)
-    entry.runtime_data = data
-    boot_timestamp = _async_boot_timestamp(hass)
-    data.reason, data.clean = determine_reason(marker, HA_VERSION, boot_timestamp)
-    data.previous_version = marker.version if marker is not None else None
-    if marker is not None:
-        # The results of the shutdown that just happened belong to this startup.
-        data.pre_results = [dict(result) for result in marker.pre_results]
-    LOG.info(
-        "Restart Hooks: previous shutdown clean=%s, reason=%s",
-        data.clean,
-        data.reason,
-    )
-    # Mark this session running at once, so an old marker can never make a
-    # later crash look clean (D5). Refreshed after STARTED (boot may appear).
-    await store.async_save(
-        _shutdown_marker(
-            PHASE_RUNNING, dt_util.utcnow(), data.pre_results, boot_timestamp
+    session = _session(hass)
+    if session.get(_SESSION_STARTUP_DONE):
+        # Entry reload (or re-setup) within the same HA session: the startup
+        # sequence already ran, so keep the last reason and run nothing new.
+        data = session[_SESSION_DATA]
+        entry.runtime_data = data
+        LOG.info(
+            "Restart Hooks reloaded; keeping reason=%s clean=%s",
+            data.reason,
+            data.clean,
         )
-    )
-    async_schedule_startup(hass, entry)
-    hass.async_add_shutdown_job(
-        HassJob(_async_shutdown_job, "restart_hooks_shutdown"), hass, entry
+    else:
+        store = RestartHooksStore(hass)
+        marker = await store.async_load()
+        data = RestartHooksData(store=store, marker=marker)
+        entry.runtime_data = data
+        session[_SESSION_DATA] = data
+        boot_timestamp = _async_boot_timestamp(hass)
+        data.reason, data.clean = determine_reason(
+            marker, HA_VERSION, boot_timestamp
+        )
+        data.previous_version = marker.version if marker is not None else None
+        if marker is not None:
+            # The results of the shutdown that just happened belong to this startup.
+            data.pre_results = [dict(result) for result in marker.pre_results]
+        LOG.info(
+            "Restart Hooks: previous shutdown clean=%s, reason=%s",
+            data.clean,
+            data.reason,
+        )
+        # Mark this session running at once, so an old marker can never make a
+        # later crash look clean (D5). Refreshed after STARTED (boot may appear).
+        await store.async_save(
+            _shutdown_marker(
+                PHASE_RUNNING, dt_util.utcnow(), data.pre_results, boot_timestamp
+            )
+        )
+        remove_started_listener = async_schedule_startup(hass, entry)
+        if remove_started_listener is not None:
+            entry.async_on_unload(remove_started_listener)
+    entry.async_on_unload(
+        hass.async_add_shutdown_job(
+            HassJob(_async_shutdown_job, "restart_hooks_shutdown"), hass, entry
+        )
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
@@ -105,6 +141,16 @@ def _timeout_option(
     return value if value > 0 else default
 
 
+def _warn_boot_once(message: str, *args: Any) -> None:
+    """Log an unexpected boot-time failure as a warning once, then debug."""
+    global _boot_warning_logged  # noqa: PLW0603 - process-wide once flag
+    if _boot_warning_logged:
+        LOG.debug(message, *args)
+    else:
+        _boot_warning_logged = True
+        LOG.warning(message, *args)
+
+
 def _async_boot_timestamp(hass: HomeAssistant) -> str | None:
     """Return the Supervisor host boot timestamp, or None when unknown."""
     try:
@@ -112,16 +158,20 @@ def _async_boot_timestamp(hass: HomeAssistant) -> str | None:
         from homeassistant.components.hassio.coordinator import get_host_info
     except ImportError:
         # Very old Home Assistant without the hassio helpers.
+        _warn_boot_once("Restart Hooks: hassio helpers unavailable; boot time unknown")
         return None
     try:
         info = get_host_info(hass)
     except hassio_exceptions.HassioNotReadyError:
         # Supervisor data not cached yet (normal early in startup); the
         # STARTED handler retries once.
+        LOG.debug("Restart Hooks: Supervisor host info not ready yet")
         return None
-    except Exception:  # noqa: BLE001 - any other hassio failure is also unknown
+    except Exception as err:  # noqa: BLE001 - any other failure is also unknown
+        _warn_boot_once("Restart Hooks: could not read host boot time: %s", err)
         return None
     if not isinstance(info, dict):
+        LOG.debug("Restart Hooks: Supervisor host info unavailable")
         return None
     value = info.get("boot_timestamp")
     return str(value) if value is not None else None
@@ -163,12 +213,23 @@ async def _async_shutdown_job(
     )
     boot_timestamp = _async_boot_timestamp(hass)
 
+    # Start fresh: if this job is cancelled (Stage 1 timeout), the FINAL_WRITE
+    # listener below saves whatever hooks finished, not the previous run's.
+    data.pre_results = []
+
     # The clean marker is saved at FINAL_WRITE (D5). The actual disk write of
     # a Store save made there can only be lost if the shutdown is killed
     # during Stage 3, which then correctly leaves this shutting_down marker.
-    await data.store.async_save(
-        _shutdown_marker(PHASE_SHUTTING_DOWN, dt_util.utcnow(), [], boot_timestamp)
-    )
+    try:
+        await data.store.async_save(
+            _shutdown_marker(
+                PHASE_SHUTTING_DOWN, dt_util.utcnow(), [], boot_timestamp
+            )
+        )
+    except Exception:  # noqa: BLE001 - a failing save must not skip the hooks
+        LOG.exception(
+            "Restart Hooks: could not save the shutdown marker; hooks still run"
+        )
 
     @callback
     def _save_clean_marker(_event: Event) -> None:
@@ -180,12 +241,18 @@ async def _async_shutdown_job(
             )
         )
 
-    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker)
+    entry.async_on_unload(
+        hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker
+        )
+    )
 
-    # Results are persisted by the FINAL_WRITE listener above (D5).
-    data.pre_results = await async_run_hooks(
+    # Results are appended to data.pre_results as each hook ends, and persisted
+    # by the FINAL_WRITE listener above (D5).
+    await async_run_hooks(
         hass,
         pre_scripts,
         per_hook_timeout=per_hook_timeout,
         total_timeout=total_timeout,
+        progress=data.pre_results.append,
     )

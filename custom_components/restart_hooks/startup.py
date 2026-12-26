@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import __version__ as HA_VERSION
@@ -24,6 +25,7 @@ from .const import (
     PHASE_RUNNING,
     PHASE_SHUTTING_DOWN,
     REASON_CORE_UPDATE,
+    REASON_FIRST_START,
     REASON_HOST_REBOOT,
     REASON_RESTART,
     REASON_RESTART_OR_REBOOT,
@@ -43,18 +45,21 @@ def determine_reason(
     marker: ShutdownMarker | None,
     current_version: str,
     current_boot: str | None,
-) -> tuple[str, bool]:
+) -> tuple[str, bool | None]:
     """Work out why Home Assistant last restarted (D5).
 
-    Returns (reason, clean). A missing marker or a ``shutting_down`` marker
+    Returns (reason, clean). No marker means the integration was just added:
+    ``first_start`` with an unknown clean state. A ``shutting_down`` marker
     means the previous shutdown never reached FINAL_WRITE: crash, kill or
-    power loss. A version change means a core update. A changed host boot
-    timestamp means a host reboot. When the boot time is unknown, a clean
-    shutdown that was not an update is reported as ``restart_or_reboot``.
+    power loss. A ``running`` marker means the previous session crashed, or
+    was killed, mid-run. A version change means a core update. A changed host
+    boot timestamp means a host reboot. When the boot time is unknown, a
+    clean shutdown that was not an update is reported as
+    ``restart_or_reboot``.
     """
-    if marker is None or marker.phase in (PHASE_SHUTTING_DOWN, PHASE_RUNNING):
-        # No marker: first run ever. shutting_down: killed before FINAL_WRITE.
-        # running: the previous session crashed, or was killed, mid-run.
+    if marker is None:
+        return REASON_FIRST_START, None
+    if marker.phase in (PHASE_SHUTTING_DOWN, PHASE_RUNNING):
         return REASON_UNCLEAN, False
     if marker.phase != PHASE_CLEAN:
         LOG.warning(
@@ -83,8 +88,22 @@ def hook_variables(data: Any) -> dict[str, Any]:
 async def async_handle_startup(
     hass: HomeAssistant, entry: RestartHooksConfigEntry
 ) -> None:
-    """Finish startup: finalize the reason, fire the event, run post hooks."""
-    from . import _async_boot_timestamp, _shutdown_marker, _timeout_option
+    """Finish startup: finalize the reason, fire the event, run post hooks.
+
+    Runs once per HA session; entry reloads reuse the recorded outcome.
+    """
+    from . import (
+        _SESSION_STARTUP_DONE,
+        _async_boot_timestamp,
+        _session,
+        _shutdown_marker,
+        _timeout_option,
+    )
+
+    session = _session(hass)
+    if session.get(_SESSION_STARTUP_DONE):
+        return
+    session[_SESSION_STARTUP_DONE] = True
 
     data = entry.runtime_data
     options = dict(entry.options)
@@ -163,14 +182,17 @@ async def async_handle_startup(
 @callback
 def async_schedule_startup(
     hass: HomeAssistant, entry: RestartHooksConfigEntry
-) -> None:
-    """Run the startup sequence after STARTED, or at once if already started."""
+) -> Callable[[], None] | None:
+    """Run the startup sequence after STARTED, or at once if already started.
+
+    Returns the STARTED listener remover when one was registered, else None.
+    """
     if hass.state is CoreState.running:
         hass.async_create_task(async_handle_startup(hass, entry))
-        return
+        return None
 
     @callback
     def _on_started(_event: Event) -> None:
         hass.async_create_task(async_handle_startup(hass, entry))
 
-    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
+    return hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
