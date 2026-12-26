@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 
 from custom_components.restart_hooks.runner import async_run_hooks
@@ -161,3 +162,49 @@ async def test_unknown_or_invalid_hook_is_error(
     )
     assert results[0]["status"] == "error"
     assert results[1]["status"] == "ok"
+
+
+async def test_renamed_script_entity_still_runs(hass: HomeAssistant) -> None:
+    """A renamed script entity resolves to its config-key service."""
+    await _setup_hook_scripts(hass)
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "script.probe_one", new_entity_id="script.renamed_one"
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("script.renamed_one") is not None
+    results = await async_run_hooks(
+        hass, ["script.renamed_one"], per_hook_timeout=10
+    )
+    assert results == [{"script": "script.renamed_one", "status": "ok"}]
+    assert SIGNALS["events"] == [1]
+
+
+async def test_already_running_hook_is_recorded(hass: HomeAssistant) -> None:
+    """A single-mode script that is already running is not reported as ok."""
+    await _setup_hook_scripts(hass)
+    task = hass.async_create_task(
+        hass.services.async_call("script", "probe_slow", {}, blocking=True)
+    )
+    for _ in range(100):
+        state = hass.states.get("script.probe_slow")
+        if state is not None and state.state == "on":
+            break
+        await asyncio.sleep(0.05)
+    assert hass.states.get("script.probe_slow").state == "on"
+    started = time.monotonic()
+    results = await async_run_hooks(
+        hass, ["script.probe_slow"], per_hook_timeout=10
+    )
+    elapsed = time.monotonic() - started
+    assert results == [
+        {
+            "script": "script.probe_slow",
+            "status": "already_running",
+            "error": "already running",
+        }
+    ]
+    # The second call returned without running, not after the 2 s delay.
+    assert elapsed < 2.0
+    task.cancel()
+    await hass.async_block_till_done()
