@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
+from homeassistant.components.hassio.exceptions import HassioNotReadyError
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import (
     EVENT_HOMEASSISTANT_STARTED,
@@ -16,6 +17,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.restart_hooks import _async_boot_timestamp
 from custom_components.restart_hooks.const import (
     CONF_POST_SCRIPTS,
     CONF_PRE_SCRIPTS,
@@ -73,6 +75,27 @@ async def _setup_entry(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     return entry
+
+
+def test_boot_timestamp_unknown_when_supervisor_not_ready(
+    hass: HomeAssistant,
+) -> None:
+    """HassioNotReadyError (F2) and None both mean unknown boot time."""
+    with patch(
+        "homeassistant.components.hassio.coordinator.get_host_info",
+        side_effect=HassioNotReadyError,
+    ):
+        assert _async_boot_timestamp(hass) is None
+    with patch(
+        "homeassistant.components.hassio.coordinator.get_host_info",
+        return_value=None,
+    ):
+        assert _async_boot_timestamp(hass) is None
+    with patch(
+        "homeassistant.components.hassio.coordinator.get_host_info",
+        return_value={"boot_timestamp": "boot-9"},
+    ):
+        assert _async_boot_timestamp(hass) == "boot-9"
 
 
 def _clean_marker(**kwargs: Any) -> ShutdownMarker:

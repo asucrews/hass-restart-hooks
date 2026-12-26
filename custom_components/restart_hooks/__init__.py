@@ -108,10 +108,18 @@ def _timeout_option(
 def _async_boot_timestamp(hass: HomeAssistant) -> str | None:
     """Return the Supervisor host boot timestamp, or None when unknown."""
     try:
+        from homeassistant.components.hassio import exceptions as hassio_exceptions
         from homeassistant.components.hassio.coordinator import get_host_info
-
+    except ImportError:
+        # Very old Home Assistant without the hassio helpers.
+        return None
+    try:
         info = get_host_info(hass)
-    except Exception:  # noqa: BLE001 - boot time is best effort
+    except hassio_exceptions.HassioNotReadyError:
+        # Supervisor data not cached yet (normal early in startup); the
+        # STARTED handler retries once.
+        return None
+    except Exception:  # noqa: BLE001 - any other hassio failure is also unknown
         return None
     if not isinstance(info, dict):
         return None
