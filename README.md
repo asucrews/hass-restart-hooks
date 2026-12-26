@@ -67,8 +67,8 @@ Settings > Devices & Services.
 
 ```sh
 python -m venv .venv
-.venv/bin/pip install "homeassistant==2026.2.3" \
-  "pytest-homeassistant-custom-component==0.13.316" pytest pytest-asyncio ruff
+.venv/bin/pip install "homeassistant==2026.10.4" \
+  "pytest-homeassistant-custom-component==0.13.375" pytest pytest-asyncio ruff
 .venv/bin/python -m pytest tests -q
 .venv/bin/python -m ruff check custom_components tests
 ```

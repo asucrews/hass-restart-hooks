@@ -17,13 +17,13 @@ jobs:
   home-assistant:
     runs-on: ubuntu-latest
     env:
-      HA_VERSION: '2026.2.3'
-      PHCC_VERSION: '0.13.316'
+      HA_VERSION: '2026.10.4'
+      PHCC_VERSION: '0.13.375'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.14'
       # Bump HA_VERSION and PHCC_VERSION together; the PHCC release pins its HA version.
       - run: python -m pip install -c "https://raw.githubusercontent.com/home-assistant/core/${HA_VERSION}/homeassistant/package_constraints.txt" "homeassistant==${HA_VERSION}" "pytest-homeassistant-custom-component==${PHCC_VERSION}"
       - run: python -m pytest tests -q
