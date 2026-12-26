@@ -1,0 +1,123 @@
+"""Config flow for the Restart Hooks integration."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+)
+
+from .const import (
+    CONF_POST_HOOK_TIMEOUT,
+    CONF_POST_SCRIPTS,
+    CONF_PRE_HOOK_TIMEOUT,
+    CONF_PRE_SCRIPTS,
+    CONF_PRE_TOTAL_TIMEOUT,
+    DEFAULT_POST_HOOK_TIMEOUT,
+    DEFAULT_PRE_HOOK_TIMEOUT,
+    DEFAULT_PRE_TOTAL_TIMEOUT,
+    DOMAIN,
+)
+
+
+class RestartHooksConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle the config flow: a single entry, configured via options."""
+
+    VERSION = 1
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm adding the single Restart Hooks entry."""
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+        if user_input is not None:
+            return self.async_create_entry(title="Restart Hooks", data={})
+        return self.async_show_form(step_id="user")
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: Any,  # noqa: ARG004
+    ) -> RestartHooksOptionsFlow:
+        """Return the options flow."""
+        return RestartHooksOptionsFlow()
+
+
+class RestartHooksOptionsFlow(OptionsFlow):
+    """Options flow: ordered pre/post hook scripts and timeouts."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Manage the options."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if not user_input.get(CONF_PRE_SCRIPTS) and not user_input.get(
+                CONF_POST_SCRIPTS
+            ):
+                errors["base"] = "no_hooks"
+            else:
+                return self.async_create_entry(data=user_input)
+        options = self.config_entry.options
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_PRE_SCRIPTS,
+                    default=list(options.get(CONF_PRE_SCRIPTS, [])),
+                ): EntitySelector(
+                    EntitySelectorConfig(domain="script", multiple=True)
+                ),
+                vol.Optional(
+                    CONF_POST_SCRIPTS,
+                    default=list(options.get(CONF_POST_SCRIPTS, [])),
+                ): EntitySelector(
+                    EntitySelectorConfig(domain="script", multiple=True)
+                ),
+                vol.Optional(
+                    CONF_PRE_HOOK_TIMEOUT,
+                    default=float(
+                        options.get(
+                            CONF_PRE_HOOK_TIMEOUT, DEFAULT_PRE_HOOK_TIMEOUT
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1, max=20, step=1, mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Optional(
+                    CONF_PRE_TOTAL_TIMEOUT,
+                    default=float(
+                        options.get(
+                            CONF_PRE_TOTAL_TIMEOUT, DEFAULT_PRE_TOTAL_TIMEOUT
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1, max=20, step=1, mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Optional(
+                    CONF_POST_HOOK_TIMEOUT,
+                    default=float(
+                        options.get(
+                            CONF_POST_HOOK_TIMEOUT, DEFAULT_POST_HOOK_TIMEOUT
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=10, max=600, step=10, mode=NumberSelectorMode.BOX
+                    )
+                ),
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

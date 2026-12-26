@@ -1,0 +1,35 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Restart Hooks",
+        "description": "Run scripts before every shutdown or restart and after every startup. Pick the scripts and timeouts in Options afterwards."
+      }
+    },
+    "error": {
+      "no_hooks": "Pick at least one pre-restart or post-startup script."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Restart Hooks Options",
+        "description": "Hooks run in order. Pre-restart hooks share 15 s of the shutdown window; a hook that overruns its timeout is cancelled and recorded.",
+        "data": {
+          "pre_scripts": "Pre-restart scripts",
+          "post_scripts": "Post-startup scripts",
+          "pre_hook_timeout": "Timeout per pre-restart hook (seconds)",
+          "pre_total_timeout": "Total budget for all pre-restart hooks (seconds)",
+          "post_hook_timeout": "Timeout per post-startup hook (seconds)"
+        },
+        "data_description": {
+          "pre_scripts": "Scripts to run before shutdown, in order",
+          "post_scripts": "Scripts to run after startup, in order"
+        }
+      }
+    },
+    "error": {
+      "no_hooks": "Pick at least one pre-restart or post-startup script."
+    }
+  }
+}
