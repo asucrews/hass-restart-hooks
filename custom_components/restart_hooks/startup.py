@@ -41,6 +41,34 @@ if TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 
+def _listen_once(
+    hass: HomeAssistant, event_type: str, listener: Callable[[Event], None]
+) -> Callable[[], None]:
+    """Listen for one event; return a remover that is safe after firing.
+
+    Calling the remover that ``async_listen_once`` returns after the event
+    already fired logs "Unable to remove unknown job listener", so unload
+    and reload after startup (or a shutdown that reached FINAL_WRITE) would
+    spam the log. The flag makes the remover a no-op once fired.
+    """
+    fired = False
+
+    @callback
+    def _handler(event: Event) -> None:
+        nonlocal fired
+        fired = True
+        listener(event)
+
+    remove = hass.bus.async_listen_once(event_type, _handler)
+
+    @callback
+    def _remove() -> None:
+        if not fired:
+            remove()
+
+    return _remove
+
+
 def determine_reason(
     marker: ShutdownMarker | None,
     current_version: str,
@@ -195,4 +223,4 @@ def async_schedule_startup(
     def _on_started(_event: Event) -> None:
         hass.async_create_task(async_handle_startup(hass, entry))
 
-    return hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
+    return _listen_once(hass, EVENT_HOMEASSISTANT_STARTED, _on_started)

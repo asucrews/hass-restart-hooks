@@ -5,10 +5,12 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from homeassistant.components.hassio.exceptions import HassioNotReadyError
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import (
     EVENT_HOMEASSISTANT_STARTED,
+    CoreState,
     Event,
     HomeAssistant,
     callback,
@@ -219,6 +221,94 @@ async def test_startup_runs_when_already_started(hass: HomeAssistant) -> None:
     hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
     await hass.async_block_till_done()
     assert len(POST_EVENTS) == 1
+
+
+async def test_reload_after_started_logs_no_listener_error(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Reloading after STARTED fired must not trip the listener remover."""
+    hass.set_state(CoreState.starting)
+    await _setup_post_script(hass)
+    entry = await _setup_entry(hass)
+    await hass.async_start()
+    await hass.async_block_till_done()
+    caplog.clear()
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert "Unable to remove unknown job listener" not in caplog.text
+
+
+async def test_unload_before_started_removes_listener(
+    hass: HomeAssistant,
+) -> None:
+    """Unloading before STARTED removes the pending STARTED listener."""
+    hass.set_state(CoreState.starting)
+    before = hass.bus.async_listeners().get("homeassistant_started", 0)
+    entry = await _setup_entry(hass)
+    assert hass.bus.async_listeners().get("homeassistant_started", 0) == before + 1
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.bus.async_listeners().get("homeassistant_started", 0) == before
+
+
+async def test_reload_before_started_keeps_session(hass: HomeAssistant) -> None:
+    """A reload while still starting reuses the session, not the Store."""
+    hass.set_state(CoreState.starting)
+    await _setup_post_script(hass)
+    entry = await _setup_entry(
+        hass, options={CONF_POST_SCRIPTS: ["script.probe_post"]}
+    )
+    assert entry.runtime_data.reason == "first_start"
+    started_count = hass.bus.async_listeners().get("homeassistant_started", 0)
+    assert started_count >= 1
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.reason == "first_start"
+    assert entry.runtime_data.clean is None
+    assert ir.async_get(hass).issues.get((DOMAIN, "unclean_shutdown")) is None
+    # Exactly one STARTED listener: the old one left with the old entry.
+    assert hass.bus.async_listeners().get("homeassistant_started", 0) == (
+        started_count
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    assert len(POST_EVENTS) == 1
+    assert entry.runtime_data.post_results == [
+        {"script": "script.probe_post", "status": "ok"}
+    ]
+
+
+async def test_remove_entry_clears_store_and_issues(
+    hass: HomeAssistant,
+) -> None:
+    """Removing the entry drops the marker and issues; re-add is first_start."""
+    await _setup_post_script(hass)
+    marker = _clean_marker(
+        pre_results=[
+            {
+                "script": "script.probe_one",
+                "status": "timeout",
+                "error": "timeout",
+            }
+        ]
+    )
+    entry = await _setup_entry(hass, marker=marker)
+    assert ir.async_get(hass).issues.get((DOMAIN, "pre_probe_one")) is not None
+    assert await RestartHooksStore(hass).async_load() is not None
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await RestartHooksStore(hass).async_load() is None
+    assert not [
+        key for key in ir.async_get(hass).issues if key[0] == DOMAIN
+    ]
+    # Re-add after a simulated restart (fresh session, same disk store).
+    entry2 = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry2.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry2.entry_id)
+    await hass.async_block_till_done()
+    assert entry2.runtime_data.reason == "first_start"
+    assert entry2.runtime_data.clean is None
+    assert ir.async_get(hass).issues.get((DOMAIN, "unclean_shutdown")) is None
 
 
 async def test_reload_runs_nothing_new(hass: HomeAssistant) -> None:
