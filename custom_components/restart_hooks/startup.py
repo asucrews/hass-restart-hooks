@@ -1,0 +1,157 @@
+"""Startup handling: restart reason, event and post-startup hooks (D5-D7)."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.const import __version__ as HA_VERSION
+from homeassistant.core import (
+    EVENT_HOMEASSISTANT_STARTED,
+    CoreState,
+    Event,
+    HomeAssistant,
+    callback,
+)
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_POST_HOOK_TIMEOUT,
+    CONF_POST_SCRIPTS,
+    DEFAULT_POST_HOOK_TIMEOUT,
+    EVENT_RESTART_HOOKS_STARTED,
+    PHASE_CLEAN,
+    PHASE_RUNNING,
+    PHASE_SHUTTING_DOWN,
+    REASON_CORE_UPDATE,
+    REASON_HOST_REBOOT,
+    REASON_RESTART,
+    REASON_RESTART_OR_REBOOT,
+    REASON_UNCLEAN,
+)
+from .runner import async_run_hooks
+from .store import ShutdownMarker
+
+if TYPE_CHECKING:
+    from . import RestartHooksConfigEntry
+
+LOG = logging.getLogger(__name__)
+
+
+def determine_reason(
+    marker: ShutdownMarker | None,
+    current_version: str,
+    current_boot: str | None,
+) -> tuple[str, bool]:
+    """Work out why Home Assistant last restarted (D5).
+
+    Returns (reason, clean). A missing marker or a ``shutting_down`` marker
+    means the previous shutdown never reached FINAL_WRITE: crash, kill or
+    power loss. A version change means a core update. A changed host boot
+    timestamp means a host reboot. When the boot time is unknown, a clean
+    shutdown that was not an update is reported as ``restart_or_reboot``.
+    """
+    if marker is None or marker.phase in (PHASE_SHUTTING_DOWN, PHASE_RUNNING):
+        # No marker: first run ever. shutting_down: killed before FINAL_WRITE.
+        # running: the previous session crashed, or was killed, mid-run.
+        return REASON_UNCLEAN, False
+    if marker.phase != PHASE_CLEAN:
+        LOG.warning(
+            "Restart Hooks found an unexpected marker phase %r; treating as unclean",
+            marker.phase,
+        )
+        return REASON_UNCLEAN, False
+    if marker.version != current_version:
+        return REASON_CORE_UPDATE, True
+    if marker.boot_timestamp is None or current_boot is None:
+        return REASON_RESTART_OR_REBOOT, True
+    if marker.boot_timestamp != current_boot:
+        return REASON_HOST_REBOOT, True
+    return REASON_RESTART, True
+
+
+def hook_variables(data: Any) -> dict[str, Any]:
+    """Return the variables passed to every post-startup hook (D6)."""
+    return {
+        "reason": data.reason,
+        "clean": data.clean,
+        "previous_version": data.previous_version,
+    }
+
+
+async def async_handle_startup(
+    hass: HomeAssistant, entry: RestartHooksConfigEntry
+) -> None:
+    """Finish startup: finalize the reason, fire the event, run post hooks."""
+    from . import _async_boot_timestamp, _shutdown_marker, _timeout_option
+
+    data = entry.runtime_data
+    options = dict(entry.options)
+
+    # The Supervisor may not have reported the host info yet at setup time;
+    # retry once now that startup has completed (D5).
+    boot_timestamp = _async_boot_timestamp(hass)
+    reason, clean = determine_reason(data.marker, HA_VERSION, boot_timestamp)
+    if (reason, clean) != (data.reason, data.clean):
+        LOG.info(
+            "Restart Hooks finalized restart reason as %s (was %s)",
+            reason,
+            data.reason,
+        )
+        data.reason = reason
+        data.clean = clean
+    await data.store.async_save(
+        _shutdown_marker(
+            PHASE_RUNNING, dt_util.utcnow(), data.pre_results, boot_timestamp
+        )
+    )
+    for listener in list(data.startup_listeners):
+        listener()
+
+    event_data = hook_variables(data)
+    hass.bus.async_fire(EVENT_RESTART_HOOKS_STARTED, event_data)
+    LOG.info(
+        "Restart Hooks: previous shutdown clean=%s, reason=%s", clean, reason
+    )
+
+    post_scripts: list[str] = list(options.get(CONF_POST_SCRIPTS, []))
+    post_timeout = _timeout_option(
+        options, CONF_POST_HOOK_TIMEOUT, DEFAULT_POST_HOOK_TIMEOUT
+    )
+    data.post_results = await async_run_hooks(
+        hass,
+        post_scripts,
+        per_hook_timeout=post_timeout,
+        variables=event_data,
+    )
+    # Persist the post results so the status survives another restart.
+    marker = await data.store.async_load()
+    pre_results = data.pre_results
+    if marker is not None:
+        pre_results = marker.pre_results or data.pre_results
+    await data.store.async_save(
+        ShutdownMarker(
+            phase=PHASE_RUNNING,
+            at=dt_util.utcnow().isoformat(),
+            version=HA_VERSION,
+            boot_timestamp=boot_timestamp,
+            pre_results=pre_results,
+            post_results=[dict(result) for result in data.post_results],
+        )
+    )
+
+
+@callback
+def async_schedule_startup(
+    hass: HomeAssistant, entry: RestartHooksConfigEntry
+) -> None:
+    """Run the startup sequence after STARTED, or at once if already started."""
+    if hass.state is CoreState.running:
+        hass.async_create_task(async_handle_startup(hass, entry))
+        return
+
+    @callback
+    def _on_started(_event: Event) -> None:
+        hass.async_create_task(async_handle_startup(hass, entry))
+
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)

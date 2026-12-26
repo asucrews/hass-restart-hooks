@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -25,10 +26,12 @@ from .const import (
     DEFAULT_PRE_HOOK_TIMEOUT,
     DEFAULT_PRE_TOTAL_TIMEOUT,
     PHASE_CLEAN,
+    PHASE_RUNNING,
     PHASE_SHUTTING_DOWN,
 )
 from .const import DOMAIN as DOMAIN
 from .runner import async_run_hooks
+from .startup import async_schedule_startup, determine_reason
 from .store import RestartHooksStore, ShutdownMarker
 
 LOG = logging.getLogger(__name__)
@@ -45,6 +48,7 @@ class RestartHooksData:
     previous_version: str | None = None
     pre_results: list[dict[str, Any]] = field(default_factory=list)
     post_results: list[dict[str, Any]] = field(default_factory=list)
+    startup_listeners: list[Callable[[], None]] = field(default_factory=list)
 
 
 type RestartHooksConfigEntry = ConfigEntry[RestartHooksData]
@@ -53,9 +57,28 @@ type RestartHooksConfigEntry = ConfigEntry[RestartHooksData]
 async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry) -> bool:
     """Set up Restart Hooks from a config entry."""
     store = RestartHooksStore(hass)
-    entry.runtime_data = RestartHooksData(
-        store=store, marker=await store.async_load()
+    marker = await store.async_load()
+    data = RestartHooksData(store=store, marker=marker)
+    entry.runtime_data = data
+    boot_timestamp = _async_boot_timestamp(hass)
+    data.reason, data.clean = determine_reason(marker, HA_VERSION, boot_timestamp)
+    data.previous_version = marker.version if marker is not None else None
+    if marker is not None:
+        # The results of the shutdown that just happened belong to this startup.
+        data.pre_results = [dict(result) for result in marker.pre_results]
+    LOG.info(
+        "Restart Hooks: previous shutdown clean=%s, reason=%s",
+        data.clean,
+        data.reason,
     )
+    # Mark this session running at once, so an old marker can never make a
+    # later crash look clean (D5). Refreshed after STARTED (boot may appear).
+    await store.async_save(
+        _shutdown_marker(
+            PHASE_RUNNING, dt_util.utcnow(), data.pre_results, boot_timestamp
+        )
+    )
+    async_schedule_startup(hass, entry)
     hass.async_add_shutdown_job(
         HassJob(_async_shutdown_job, "restart_hooks_shutdown"), hass, entry
     )
