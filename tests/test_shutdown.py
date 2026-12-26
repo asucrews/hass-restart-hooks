@@ -47,6 +47,8 @@ async def _setup_entry(
                 "probe_pre": {
                     "sequence": [
                         {"event": "pre_ran", "event_data": {"n": 1}},
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
                     ]
                 },
                 "probe_slow": {

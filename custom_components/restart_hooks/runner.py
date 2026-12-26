@@ -5,9 +5,16 @@ Pre-restart hooks run from a Stage 1 shutdown job (never from an
 hooks run after ``EVENT_HOMEASSISTANT_STARTED``. Each hook calls the script
 entity's own ``script.<name>`` service with ``blocking=True``, which waits for
 the script run to finish. The service name is the script's config key
-(entity registry unique id), so renamed script entities keep working. A hook
-that fails, is already running, or overruns its timeout is recorded and never
-stops the other hooks.
+(entity registry unique id), so renamed script entities keep working.
+
+Success contract (D12): a hook is ``ok`` only if the script call returns a
+service response with ``ok: true`` — the hook script ends with ``stop:`` plus
+``response_variable`` holding ``{"ok": true}``. Anything else (no response,
+``ok`` missing or false, an aborted or stopped run) is ``no_confirmation``,
+a failure for Repairs, unless it is an error, a timeout or an already-running
+script, which keep their own status. A hook that fails, is already running,
+is stopped externally or overruns its timeout is recorded and never stops
+the other hooks — only a cancellation of the job itself ends the run.
 """
 
 from __future__ import annotations
@@ -26,8 +33,21 @@ STATUS_TIMEOUT: str = "timeout"
 STATUS_ERROR: str = "error"
 STATUS_SKIPPED: str = "skipped"
 STATUS_ALREADY_RUNNING: str = "already_running"
+STATUS_NO_CONFIRMATION: str = "no_confirmation"
 
 LOG = logging.getLogger(__name__)
+
+
+def _job_cancelled() -> bool:
+    """Return True when the current task itself is being cancelled.
+
+    Our own ``asyncio.timeout`` converts its expiry to TimeoutError, so a
+    CancelledError seen here is either an external cancellation of this job
+    (count > 0: re-raise) or a hook-level cancellation such as a script
+    stopped from the outside (count == 0: record and continue).
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 async def async_run_hooks(
@@ -38,12 +58,14 @@ async def async_run_hooks(
     total_timeout: float | None = None,
     variables: dict[str, Any] | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
+    started: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run scripts in order and return one result dict per script.
 
     ``total_timeout`` caps the whole run; hooks left when the budget is spent
     are recorded as skipped. ``progress`` is called with each result as soon
-    as its hook ends, so a cancelled run still keeps partial results.
+    as its hook ends (so a cancelled run keeps partial results) and
+    ``started`` with the entity id before each hook attempt.
     """
     results: list[dict[str, Any]] = []
     deadline: float | None = None
@@ -55,38 +77,48 @@ async def async_run_hooks(
         if progress is not None:
             progress(result)
 
-    for entity_id in scripts:
+    for ref in scripts:
         timeout = per_hook_timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _record(
                     {
-                        "script": entity_id,
+                        "script": ref,
                         "status": STATUS_SKIPPED,
                         "error": "total budget exhausted",
                     }
                 )
                 continue
             timeout = min(timeout, remaining)
-        _record(await _async_run_one_hook(hass, entity_id, timeout, variables))
+        if started is not None:
+            started(ref)
+        _record(await run_one_hook(hass, ref, timeout, variables))
     return results
 
 
-def _resolve_service(hass: HomeAssistant, entity_id: str) -> tuple[str, str]:
-    """Return the (domain, service) that runs the hook.
+def _resolve_hook(hass: HomeAssistant, ref: str) -> tuple[str, str, str | None]:
+    """Resolve a configured hook ref to (domain, service, entity_id).
 
-    Script services are registered under the script's config key, which is
-    the entity registry unique id and does not change when the entity is
-    renamed. Without a registry entry, fall back to the entity object id.
+    ``ref`` is a registry id (D15) or, for options migrated from older
+    versions, an entity id. Registry lookups survive renames: the service
+    name is the script's config key, which never changes. Without a registry
+    entry, fall back to the entity object id; ``entity_id`` is None then.
     """
-    domain, object_id = split_entity_id(entity_id)
-    if domain != "script":
-        return domain, object_id
-    entry = er.async_get(hass).async_get(entity_id)
-    if entry is not None and entry.unique_id:
-        return domain, entry.unique_id
-    return domain, object_id
+    registry = er.async_get(hass)
+    entity_id = er.async_resolve_entity_id(registry, ref)
+    if entity_id is not None:
+        entry = registry.async_get(entity_id)
+        if (
+            entry is not None
+            and entry.domain == "script"
+            and entry.unique_id
+        ):
+            return "script", entry.unique_id, entity_id
+        domain, _, object_id = entity_id.partition(".")
+        return domain, object_id, entity_id
+    domain, object_id = split_entity_id(ref)
+    return domain, object_id, None
 
 
 def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
@@ -97,44 +129,72 @@ def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
     return state.attributes.get("last_triggered")
 
 
-async def _async_run_one_hook(
+async def run_one_hook(
     hass: HomeAssistant,
-    entity_id: str,
+    ref: str,
     timeout: float,
     variables: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Run one hook script and wait for it to finish."""
+    """Run one hook script and wait for it to finish (D12 contract)."""
     try:
-        domain, service = _resolve_service(hass, entity_id)
+        domain, service, entity_id = _resolve_hook(hass, ref)
     except (ValueError, AttributeError) as err:
-        LOG.warning("Restart hook %s is not a valid script entity: %s", entity_id, err)
-        return {"script": entity_id, "status": STATUS_ERROR, "error": str(err)}
-    watch_run = domain == "script"
+        LOG.warning("Restart hook %s is not a valid script entity: %s", ref, err)
+        return {"script": ref, "status": STATUS_ERROR, "error": str(err)}
+    record_id = entity_id or ref
+    watch_run = domain == "script" and entity_id is not None
     triggered_before = _last_triggered(hass, entity_id) if watch_run else None
     try:
         async with asyncio.timeout(timeout):
-            await hass.services.async_call(
-                domain, service, dict(variables or {}), blocking=True
+            response = await hass.services.async_call(
+                domain,
+                service,
+                dict(variables or {}),
+                blocking=True,
+                return_response=True,
             )
     except TimeoutError:
         LOG.warning(
             "Restart hook %s timed out after %s seconds and was cancelled",
-            entity_id,
+            record_id,
             timeout,
         )
-        return {"script": entity_id, "status": STATUS_TIMEOUT, "error": "timeout"}
+        return {"script": record_id, "status": STATUS_TIMEOUT, "error": "timeout"}
+    except asyncio.CancelledError:
+        if _job_cancelled():
+            raise
+        # The hook's own run was cancelled from the outside (e.g. the script
+        # was stopped while running): the job itself is fine, continue.
+        LOG.warning(
+            "Restart hook %s was stopped externally; recording no confirmation",
+            record_id,
+        )
+        return {
+            "script": record_id,
+            "status": STATUS_NO_CONFIRMATION,
+            "error": "stopped externally",
+        }
     except Exception as err:  # noqa: BLE001 - one bad hook never stops the others
-        LOG.warning("Restart hook %s failed: %s", entity_id, err)
-        return {"script": entity_id, "status": STATUS_ERROR, "error": str(err)}
+        LOG.warning("Restart hook %s failed: %s", record_id, err)
+        return {"script": record_id, "status": STATUS_ERROR, "error": str(err)}
     if watch_run and _last_triggered(hass, entity_id) == triggered_before:
         # The call returned without starting a run: a single-mode script that
         # is already running. Record it instead of reporting a false ok.
         LOG.warning(
-            "Restart hook %s is already running; no new run started", entity_id
+            "Restart hook %s is already running; no new run started", record_id
         )
         return {
-            "script": entity_id,
+            "script": record_id,
             "status": STATUS_ALREADY_RUNNING,
             "error": "already running",
         }
-    return {"script": entity_id, "status": STATUS_OK}
+    if isinstance(response, dict) and response.get("ok"):
+        return {"script": record_id, "status": STATUS_OK}
+    LOG.warning(
+        "Restart hook %s did not confirm success (response=%r)", record_id, response
+    )
+    return {
+        "script": record_id,
+        "status": STATUS_NO_CONFIRMATION,
+        "error": "no confirmation",
+    }

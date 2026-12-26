@@ -26,6 +26,40 @@ Status: in development, not yet released. See
   (single-mode script started elsewhere) is recorded as `already_running` and
   raises a Repairs issue; it does not wait. Keep hook scripts short and give
   them `max_runs` or parallel mode if anything else may trigger them.
+- **Hook success contract**: a hook is `ok` only if the script call returns a
+  service response with `ok: true`. Anything else — no response, `ok` missing
+  or false, an aborted run, a wait that timed out, a run stopped mid-way — is
+  `no_confirmation`, which raises a Repairs issue just like a failure. So every
+  hook script must confirm, as its last step:
+
+  ```yaml
+  alias: Example pre hook
+  sequence:
+    - service: light.turn_on
+      target:
+        entity_id: light.porch
+    - variables:
+        hook_result:
+          ok: true
+    - stop: "done"
+      response_variable: hook_result
+  ```
+
+  ```yaml
+  alias: Example post hook
+  sequence:
+    - service: notify.persistent_notification
+      data:
+        message: "Started, reason: {{ reason }}, clean: {{ clean }}"
+    - variables:
+        hook_result:
+          ok: true
+    - stop: "done"
+      response_variable: hook_result
+  ```
+
+  (The `reason` / `clean` / `previous_version` variables exist in post-startup
+  hooks; pre-restart hooks take no variables.)
 - **Restart reason** is worked out at startup from a marker kept in Home
   Assistant storage: a missing marker means the integration was just added
   (`first_start`, clean unknown). A marker left by a killed shutdown means the

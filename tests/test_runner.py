@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from homeassistant.core import Event, HomeAssistant, callback
@@ -18,6 +19,12 @@ SIGNALS: dict[str, list[Any]] = {}
 
 def _reset_signals() -> None:
     SIGNALS["events"] = []
+
+
+CONFIRM_TAIL = [
+    {"variables": {"hook_result": {"ok": True}}},
+    {"stop": "done", "response_variable": "hook_result"},
+]
 
 
 async def _setup_hook_scripts(hass: HomeAssistant) -> None:
@@ -39,27 +46,63 @@ async def _setup_hook_scripts(hass: HomeAssistant) -> None:
                 "probe_one": {
                     "sequence": [
                         {"event": "hook_probe", "event_data": {"n": 1}},
+                        *CONFIRM_TAIL,
                     ]
                 },
                 "probe_two": {
                     "sequence": [
                         {"event": "hook_probe", "event_data": {"n": 2}},
+                        *CONFIRM_TAIL,
                     ]
                 },
                 "probe_three": {
                     "sequence": [
                         {"event": "hook_probe", "event_data": {"n": 3}},
+                        *CONFIRM_TAIL,
                     ]
                 },
                 "probe_slow": {
                     "sequence": [
                         {"delay": {"seconds": 2}},
                         {"event": "hook_probe", "event_data": {"n": "slow"}},
+                        *CONFIRM_TAIL,
                     ]
                 },
                 "probe_broken": {
                     "sequence": [
                         {"service": "no_such_domain.no_such_service"},
+                    ]
+                },
+                "probe_plain": {
+                    "sequence": [
+                        {"event": "hook_probe", "event_data": {"n": "plain"}},
+                    ]
+                },
+                "probe_denied": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": False}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+                "probe_abort": {"sequence": [{"stop": "boom", "error": True}]},
+                "probe_wait_nocontinue": {
+                    "sequence": [
+                        {
+                            "wait_for_trigger": {
+                                "platform": "state",
+                                "entity_id": "input_boolean.never_here",
+                                "to": "on",
+                            },
+                            "timeout": {"seconds": 1},
+                            "continue_on_timeout": False,
+                        },
+                    ]
+                },
+                "probe_slow_long": {
+                    "sequence": [
+                        {"delay": {"seconds": 30}},
+                        {"event": "hook_probe", "event_data": {"n": "long"}},
+                        *CONFIRM_TAIL,
                     ]
                 },
             }
@@ -208,3 +251,119 @@ async def test_already_running_hook_is_recorded(hass: HomeAssistant) -> None:
     assert elapsed < 2.0
     task.cancel()
     await hass.async_block_till_done()
+
+
+async def test_no_response_is_no_confirmation(hass: HomeAssistant) -> None:
+    """A script without a response variable is not ok (D12)."""
+    await _setup_hook_scripts(hass)
+    results = await async_run_hooks(
+        hass, ["script.probe_plain"], per_hook_timeout=10
+    )
+    assert results == [
+        {
+            "script": "script.probe_plain",
+            "status": "no_confirmation",
+            "error": "no confirmation",
+        }
+    ]
+    assert SIGNALS["events"] == ["plain"]
+
+
+async def test_ok_false_is_no_confirmation(hass: HomeAssistant) -> None:
+    """A response with ok: false is not ok (D12)."""
+    await _setup_hook_scripts(hass)
+    results = await async_run_hooks(
+        hass, ["script.probe_denied"], per_hook_timeout=10
+    )
+    assert results[0]["status"] == "no_confirmation"
+
+
+async def test_aborted_script_is_no_confirmation(
+    hass: HomeAssistant,
+) -> None:
+    """A script stopped with error returns no response, never ok (D12)."""
+    await _setup_hook_scripts(hass)
+    results = await async_run_hooks(
+        hass, ["script.probe_abort"], per_hook_timeout=10
+    )
+    assert results == [
+        {
+            "script": "script.probe_abort",
+            "status": "no_confirmation",
+            "error": "no confirmation",
+        }
+    ]
+
+
+async def test_wait_timeout_without_continue_is_no_confirmation(
+    hass: HomeAssistant,
+) -> None:
+    """A wait_for_trigger timeout with continue_on_timeout false is never ok."""
+    await _setup_hook_scripts(hass)
+    results = await async_run_hooks(
+        hass, ["script.probe_wait_nocontinue"], per_hook_timeout=10
+    )
+    assert results == [
+        {
+            "script": "script.probe_wait_nocontinue",
+            "status": "no_confirmation",
+            "error": "no confirmation",
+        }
+    ]
+
+
+async def test_internally_cancelled_hook_is_no_confirmation(
+    hass: HomeAssistant,
+) -> None:
+    """A CancelledError that is not the job's is recorded, job continues."""
+    from homeassistant.core import ServiceRegistry
+
+    await _setup_hook_scripts(hass)
+
+    real_call = ServiceRegistry.async_call
+    calls = 0
+
+    async def flaky_call(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise asyncio.CancelledError("inner cancel")
+        return await real_call(self, *args, **kwargs)
+
+    with patch.object(
+        ServiceRegistry, "async_call", autospec=True, side_effect=flaky_call
+    ):
+        results = await async_run_hooks(
+            hass, ["script.probe_one", "script.probe_two"], per_hook_timeout=10
+        )
+    assert [result["status"] for result in results] == ["no_confirmation", "ok"]
+    assert SIGNALS["events"] == [2]
+
+
+async def test_stopped_hook_is_no_confirmation_and_next_runs(
+    hass: HomeAssistant,
+) -> None:
+    """A hook stopped from the outside does not cancel the job (C5)."""
+    await _setup_hook_scripts(hass)
+    task = hass.async_create_task(
+        async_run_hooks(
+            hass,
+            ["script.probe_slow_long", "script.probe_one"],
+            per_hook_timeout=30,
+        )
+    )
+    for _ in range(100):
+        state = hass.states.get("script.probe_slow_long")
+        if state is not None and state.state == "on":
+            break
+        await asyncio.sleep(0.05)
+    assert hass.states.get("script.probe_slow_long").state == "on"
+    await hass.services.async_call(
+        "script", "turn_off", {"entity_id": "script.probe_slow_long"}, blocking=True
+    )
+    results = await task
+    assert [result["status"] for result in results] == [
+        "no_confirmation",
+        "ok",
+    ]
+    assert SIGNALS["events"] == [1]

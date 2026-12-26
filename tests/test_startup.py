@@ -56,7 +56,9 @@ async def _setup_post_script(hass: HomeAssistant) -> None:
                                 "clean": "{{ clean }}",
                                 "previous_version": "{{ previous_version }}",
                             },
-                        }
+                        },
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
                     ]
                 }
             }

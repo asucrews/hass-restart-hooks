@@ -13,16 +13,22 @@ from homeassistant.helpers.issue_registry import (
 )
 
 from .const import DOMAIN
-from .runner import STATUS_ALREADY_RUNNING, STATUS_ERROR, STATUS_OK, STATUS_TIMEOUT
+from .runner import (
+    STATUS_ALREADY_RUNNING,
+    STATUS_ERROR,
+    STATUS_NO_CONFIRMATION,
+    STATUS_OK,
+    STATUS_TIMEOUT,
+)
 
 LOG = logging.getLogger(__name__)
 
-# Hooks that failed, timed out or never ran because the script was already
-# running get an issue. A skipped hook (total budget spent) neither raises
-# nor clears: it never ran, so there is nothing to forgive, and the
-# aggregate status sensor already shows failed.
+# Hooks that failed, timed out, never confirmed success or never ran because
+# the script was already running get an issue. A skipped hook (total budget
+# spent) neither raises nor clears: it never ran, so there is nothing to
+# forgive, and the aggregate status sensor already shows failed.
 _FAILED_STATUSES = frozenset(
-    {STATUS_ERROR, STATUS_TIMEOUT, STATUS_ALREADY_RUNNING}
+    {STATUS_ERROR, STATUS_TIMEOUT, STATUS_ALREADY_RUNNING, STATUS_NO_CONFIRMATION}
 )
 
 
