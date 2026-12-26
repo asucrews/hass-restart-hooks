@@ -1,0 +1,198 @@
+"""Integration tests for startup: reason, event and post hooks (D5-D7, V1)."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import patch
+
+from homeassistant.const import __version__ as HA_VERSION
+from homeassistant.core import (
+    EVENT_HOMEASSISTANT_STARTED,
+    Event,
+    HomeAssistant,
+    callback,
+)
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.restart_hooks.const import (
+    CONF_POST_SCRIPTS,
+    CONF_PRE_SCRIPTS,
+    DOMAIN,
+    EVENT_RESTART_HOOKS_STARTED,
+    PHASE_CLEAN,
+    PHASE_RUNNING,
+)
+from custom_components.restart_hooks.store import RestartHooksStore, ShutdownMarker
+
+POST_EVENTS: list[dict[str, Any]] = []
+
+
+async def _setup_post_script(hass: HomeAssistant) -> None:
+    """Set up a post hook that reports the variables it received."""
+    POST_EVENTS.clear()
+
+    @callback
+    def _record(event: Event) -> None:
+        POST_EVENTS.append(dict(event.data))
+
+    hass.bus.async_listen("post_ran", _record)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "probe_post": {
+                    "sequence": [
+                        {
+                            "event": "post_ran",
+                            "event_data": {
+                                "reason": "{{ reason }}",
+                                "clean": "{{ clean }}",
+                                "previous_version": "{{ previous_version }}",
+                            },
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+
+async def _setup_entry(
+    hass: HomeAssistant,
+    options: dict[str, Any] | None = None,
+    marker: ShutdownMarker | None = None,
+) -> MockConfigEntry:
+    if marker is not None:
+        await RestartHooksStore(hass).async_save(marker)
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=options or {})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def _clean_marker(**kwargs: Any) -> ShutdownMarker:
+    return ShutdownMarker(
+        phase=PHASE_CLEAN,
+        at="2026-01-01T00:00:00+00:00",
+        version=HA_VERSION,
+        boot_timestamp="boot-1",
+        **kwargs,
+    )
+
+
+async def test_first_install_reports_unclean_without_issue(
+    hass: HomeAssistant,
+) -> None:
+    """No marker: reason unclean, clean off, running marker saved, no issue."""
+    await _setup_post_script(hass)
+    entry = await _setup_entry(hass)
+    data = entry.runtime_data
+    assert data.reason == "unclean"
+    assert data.clean is False
+    assert data.previous_version is None
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.phase == PHASE_RUNNING
+    assert stored.version == HA_VERSION
+    assert ir.async_get(hass).issues.get((DOMAIN, "unclean_shutdown")) is None
+
+
+async def test_clean_shutdown_same_boot_is_restart(hass: HomeAssistant) -> None:
+    """Same version and boot: reason restart, clean on, marker running."""
+    await _setup_post_script(hass)
+    with patch(
+        "custom_components.restart_hooks._async_boot_timestamp",
+        return_value="boot-1",
+    ):
+        entry = await _setup_entry(hass, marker=_clean_marker())
+        await hass.async_block_till_done()
+    data = entry.runtime_data
+    assert data.reason == "restart"
+    assert data.clean is True
+    assert data.previous_version == HA_VERSION
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.phase == PHASE_RUNNING
+
+
+async def test_started_event_and_post_hook_variables(
+    hass: HomeAssistant,
+) -> None:
+    """The event fires with the restart data; post hooks get the same variables."""
+    await _setup_post_script(hass)
+    started_events: list[dict[str, Any]] = []
+
+    @callback
+    def _record_started(event: Event) -> None:
+        started_events.append(dict(event.data))
+
+    hass.bus.async_listen(EVENT_RESTART_HOOKS_STARTED, _record_started)
+    entry = await _setup_entry(
+        hass, options={CONF_POST_SCRIPTS: ["script.probe_post"]}
+    )
+    assert entry.runtime_data.post_results == [
+        {"script": "script.probe_post", "status": "ok"}
+    ]
+    assert len(started_events) == 1
+    event_data = started_events[0]
+    assert event_data["reason"] == "unclean"
+    assert event_data["clean"] is False
+    assert event_data["previous_version"] is None
+    assert len(POST_EVENTS) == 1
+    assert POST_EVENTS[0] == {
+        "reason": "unclean",
+        "clean": False,
+        "previous_version": None,
+    }
+
+
+async def test_pre_results_carried_and_failure_raises_issue(
+    hass: HomeAssistant,
+) -> None:
+    """The shutdown's pre results belong to this startup and failed ones warn."""
+    await _setup_post_script(hass)
+    marker = _clean_marker(
+        pre_results=[{"script": "script.probe_one", "status": "timeout"}]
+    )
+    entry = await _setup_entry(hass, marker=marker)
+    assert entry.runtime_data.pre_results == marker.pre_results
+    issue = ir.async_get(hass).issues.get((DOMAIN, "pre_probe_one"))
+    assert issue is not None
+    assert issue.severity is ir.IssueSeverity.WARNING
+
+
+async def test_unclean_shutdown_raises_info_issue(hass: HomeAssistant) -> None:
+    """A killed shutdown raises the persistent info issue at startup (U3)."""
+    await _setup_post_script(hass)
+    marker = ShutdownMarker(
+        phase="shutting_down",
+        at="2026-01-01T00:00:00+00:00",
+        version=HA_VERSION,
+        boot_timestamp="boot-1",
+    )
+    await _setup_entry(hass, marker=marker)
+    issue = ir.async_get(hass).issues.get((DOMAIN, "unclean_shutdown"))
+    assert issue is not None
+    # Warning, not info: this Home Assistant release has no info severity.
+    assert issue.severity is ir.IssueSeverity.WARNING
+
+
+async def test_startup_runs_when_already_started(hass: HomeAssistant) -> None:
+    """Late setup (state already running) still runs the startup sequence."""
+    assert hass.state is not None
+    await _setup_post_script(hass)
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [], CONF_POST_SCRIPTS: ["script.probe_post"]},
+    )
+    assert entry.runtime_data.reason is not None
+    assert len(POST_EVENTS) == 1
+    # Firing STARTED again must not duplicate the run.
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+    assert len(POST_EVENTS) == 1

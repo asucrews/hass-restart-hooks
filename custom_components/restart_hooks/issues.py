@@ -72,7 +72,11 @@ def raise_hook_issues(
 
 
 def raise_unclean_issue(hass: HomeAssistant, when: str | None) -> None:
-    """Raise the info-level issue after an unclean shutdown (U3)."""
+    """Raise the unclean-shutdown issue (U3).
+
+    The plan calls for info severity, but this Home Assistant release only
+    offers critical/error/warning, so warning is used.
+    """
     LOG.warning("Restart Hooks: previous shutdown was unclean; raising Repairs issue")
     async_create_issue(
         hass,
@@ -80,7 +84,7 @@ def raise_unclean_issue(hass: HomeAssistant, when: str | None) -> None:
         "unclean_shutdown",
         is_fixable=False,
         is_persistent=True,
-        severity=IssueSeverity.INFO,
+        severity=IssueSeverity.WARNING,
         translation_key="unclean_shutdown",
         translation_placeholders={"when": when or "unknown"},
     )

@@ -1,0 +1,73 @@
+"""Tests for the config flow and options flow (U2)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant import config_entries
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.restart_hooks.const import (
+    CONF_POST_HOOK_TIMEOUT,
+    CONF_POST_SCRIPTS,
+    CONF_PRE_HOOK_TIMEOUT,
+    CONF_PRE_SCRIPTS,
+    CONF_PRE_TOTAL_TIMEOUT,
+    DOMAIN,
+)
+
+
+async def test_single_entry(hass: HomeAssistant) -> None:
+    """The user flow creates the single entry; a second one aborts."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] == "form"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] == "create_entry"
+    assert result["title"] == "Restart Hooks"
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] == "abort"
+    assert result["reason"] == "already_configured"
+
+
+async def test_options_flow(hass: HomeAssistant) -> None:
+    """The options flow stores ordered scripts and timeouts."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={}, unique_id=DOMAIN, title="Restart Hooks"
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "form"
+
+    data: dict[str, Any] = {
+        CONF_PRE_SCRIPTS: ["script.probe_one", "script.probe_two"],
+        CONF_POST_SCRIPTS: ["script.probe_post"],
+        CONF_PRE_HOOK_TIMEOUT: 8,
+        CONF_PRE_TOTAL_TIMEOUT: 12,
+        CONF_POST_HOOK_TIMEOUT: 60,
+    }
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input=data
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"] == data
+
+
+async def test_options_flow_rejects_empty_hooks(hass: HomeAssistant) -> None:
+    """Options with no hooks at all show an error instead of saving."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={}, unique_id=DOMAIN, title="Restart Hooks"
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "form"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={}
+    )
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "no_hooks"}

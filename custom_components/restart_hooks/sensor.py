@@ -71,7 +71,7 @@ class LastPreHookStatusSensor(_RestartHooksSensorBase):
     """Aggregate status of the last pre-restart hook run."""
 
     _key = "last_pre_hook_status"
-    _attr_name = "Last pre-restart hooks status"
+    _attr_name = "Last pre hook status"
     _attr_icon = "mdi:script-text-play"
 
     @property
@@ -84,7 +84,7 @@ class LastPostHookStatusSensor(_RestartHooksSensorBase):
     """Aggregate status of the last post-startup hook run."""
 
     _key = "last_post_hook_status"
-    _attr_name = "Last post-startup hooks status"
+    _attr_name = "Last post hook status"
     _attr_icon = "mdi:script-text-play"
 
     @property
