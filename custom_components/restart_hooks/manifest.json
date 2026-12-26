@@ -9,7 +9,6 @@
   "after_dependencies": ["hassio", "script"],
   "codeowners": ["@asucrews"],
   "config_flow": true,
-  "homeassistant": "2026.2.0",
   "integration_type": "service",
   "iot_class": "calculated",
   "loggers": ["custom_components.restart_hooks"]
