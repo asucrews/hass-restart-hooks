@@ -19,3 +19,9 @@ First release.
   status.
 - Config flow with a single entry; options flow with ordered pre/post script
   pickers and the three timeouts.
+- Pre-review round 1: unloading removes the shutdown job and listeners;
+  reloads keep the startup outcome and never re-run post hooks or issues;
+  hook services resolve via the entity registry so renames keep working; a
+  hook whose script is already running records `already_running`; skipped
+  hooks leave issues alone; empty hook lists allowed; pre timeouts capped at
+  15 s; first installs report `first_start` with unknown clean state.
