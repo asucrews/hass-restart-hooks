@@ -13,13 +13,17 @@ from homeassistant.helpers.issue_registry import (
 )
 
 from .const import DOMAIN
-from .runner import STATUS_ERROR, STATUS_TIMEOUT
+from .runner import STATUS_ALREADY_RUNNING, STATUS_ERROR, STATUS_OK, STATUS_TIMEOUT
 
 LOG = logging.getLogger(__name__)
 
-# Only hooks that actually failed or timed out get an issue; skipped hooks
-# are covered by the aggregate status sensors.
-_FAILED_STATUSES = frozenset({STATUS_ERROR, STATUS_TIMEOUT})
+# Hooks that failed, timed out or never ran because the script was already
+# running get an issue. A skipped hook (total budget spent) neither raises
+# nor clears: it never ran, so there is nothing to forgive, and the
+# aggregate status sensor already shows failed.
+_FAILED_STATUSES = frozenset(
+    {STATUS_ERROR, STATUS_TIMEOUT, STATUS_ALREADY_RUNNING}
+)
 
 
 def _issue_id(hook: str, entity_id: str) -> str:
@@ -41,11 +45,15 @@ def raise_hook_issues(
     results: list[dict[str, Any]],
     when: str,
 ) -> None:
-    """Raise one warning issue per failed hook; clear issues for fixed hooks."""
+    """Raise one warning issue per failed hook; clear issues for fixed hooks.
+
+    A skipped hook leaves existing issues untouched.
+    """
     for result in results:
         entity_id = str(result.get("script", "unknown"))
         issue_id = _issue_id(hook, entity_id)
-        if result.get("status") in _FAILED_STATUSES:
+        status = result.get("status")
+        if status in _FAILED_STATUSES:
             error = str(result.get("error", "unknown error"))
             LOG.warning(
                 "Restart Hooks %s hook %s failed (%s); raising Repairs issue",
@@ -67,7 +75,7 @@ def raise_hook_issues(
                     "when": _when(result, when),
                 },
             )
-        else:
+        elif status == STATUS_OK:
             async_delete_issue(hass, DOMAIN, issue_id)
 
 

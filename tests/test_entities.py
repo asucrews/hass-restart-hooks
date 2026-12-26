@@ -24,16 +24,16 @@ async def _setup_entry(
 
 
 async def test_first_install_entity_states(hass: HomeAssistant) -> None:
-    """Fresh install: unclean/off with unknown hook statuses."""
+    """Fresh install: first_start with unknown clean and hook statuses."""
     await _setup_entry(hass)
     assert hass.states.get("sensor.restart_hooks_last_restart_reason") is not None
     assert (
         hass.states.get("sensor.restart_hooks_last_restart_reason").state
-        == "unclean"
+        == "first_start"
     )
     assert (
         hass.states.get("binary_sensor.restart_hooks_last_shutdown_clean").state
-        == "off"
+        == "unknown"
     )
     assert (
         hass.states.get("sensor.restart_hooks_last_pre_hook_status").state

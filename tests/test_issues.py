@@ -59,6 +59,36 @@ async def test_hook_success_clears_issue(hass: HomeAssistant) -> None:
     assert _get(hass, "post_probe_one") is None
 
 
+async def test_skipped_hook_leaves_issue_untouched(
+    hass: HomeAssistant,
+) -> None:
+    """A skipped hook neither raises nor clears an issue."""
+    raise_hook_issues(
+        hass,
+        "pre",
+        [{"script": "script.probe_one", "status": "error", "error": "boom"}],
+        "2026-01-01T00:00:00+00:00",
+    )
+    await hass.async_block_till_done()
+    assert _get(hass, "pre_probe_one") is not None
+    raise_hook_issues(
+        hass,
+        "pre",
+        [{"script": "script.probe_one", "status": "skipped"}],
+        "2026-01-01T00:00:00+00:00",
+    )
+    await hass.async_block_till_done()
+    assert _get(hass, "pre_probe_one") is not None
+    raise_hook_issues(
+        hass,
+        "pre",
+        [{"script": "script.probe_two", "status": "skipped"}],
+        "2026-01-01T00:00:00+00:00",
+    )
+    await hass.async_block_till_done()
+    assert _get(hass, "pre_probe_two") is None
+
+
 async def test_unclean_issue_is_persistent(hass: HomeAssistant) -> None:
     """An unclean startup raises the persistent unclean issue (U3).
 

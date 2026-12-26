@@ -34,6 +34,7 @@ REASON_CORE_UPDATE: Final = "core_update"
 REASON_HOST_REBOOT: Final = "host_reboot"
 REASON_RESTART_OR_REBOOT: Final = "restart_or_reboot"
 REASON_UNCLEAN: Final = "unclean"
+REASON_FIRST_START: Final = "first_start"
 
 # Event fired with the restart data before the post hooks run.
 EVENT_RESTART_HOOKS_STARTED: Final = "restart_hooks_started"

@@ -5,9 +5,6 @@
         "title": "Restart Hooks",
         "description": "Run scripts before every shutdown or restart and after every startup. Pick the scripts and timeouts in Options afterwards."
       }
-    },
-    "error": {
-      "no_hooks": "Pick at least one pre-restart or post-startup script."
     }
   },
   "options": {
@@ -27,9 +24,6 @@
           "post_scripts": "Scripts to run after startup, in order"
         }
       }
-    },
-    "error": {
-      "no_hooks": "Pick at least one pre-restart or post-startup script."
     }
   },
   "issues": {

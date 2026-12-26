@@ -58,8 +58,8 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     assert result["data"] == data
 
 
-async def test_options_flow_rejects_empty_hooks(hass: HomeAssistant) -> None:
-    """Options with no hooks at all show an error instead of saving."""
+async def test_options_flow_accepts_empty_hooks(hass: HomeAssistant) -> None:
+    """Options with no hooks save, so the last hook can be removed."""
     entry = MockConfigEntry(
         domain=DOMAIN, data={}, unique_id=DOMAIN, title="Restart Hooks"
     )
@@ -69,5 +69,6 @@ async def test_options_flow_rejects_empty_hooks(hass: HomeAssistant) -> None:
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], user_input={}
     )
-    assert result["type"] == "form"
-    assert result["errors"] == {"base": "no_hooks"}
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_PRE_SCRIPTS] == []
+    assert result["data"][CONF_POST_SCRIPTS] == []

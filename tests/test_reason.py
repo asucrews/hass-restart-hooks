@@ -6,6 +6,7 @@ from custom_components.restart_hooks.const import (
     PHASE_CLEAN,
     PHASE_RUNNING,
     PHASE_SHUTTING_DOWN,
+    REASON_FIRST_START,
 )
 from custom_components.restart_hooks.startup import determine_reason
 from custom_components.restart_hooks.store import ShutdownMarker
@@ -19,9 +20,10 @@ def _clean(boot_timestamp: str | None = "boot-1") -> ShutdownMarker:
     )
 
 
-def test_no_marker_is_unclean() -> None:
-    """A missing marker (first install) reports unclean."""
-    assert determine_reason(None, VERSION, "boot-1") == ("unclean", False)
+def test_no_marker_is_first_start() -> None:
+    """A missing marker (first install) reports first_start, clean unknown."""
+    assert determine_reason(None, VERSION, "boot-1") == (REASON_FIRST_START, None)
+    assert determine_reason(None, VERSION, None) == (REASON_FIRST_START, None)
 
 
 def test_shutting_down_marker_is_unclean() -> None:

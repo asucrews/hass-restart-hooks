@@ -59,14 +59,8 @@ class RestartHooksOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage the options."""
-        errors: dict[str, str] = {}
         if user_input is not None:
-            if not user_input.get(CONF_PRE_SCRIPTS) and not user_input.get(
-                CONF_POST_SCRIPTS
-            ):
-                errors["base"] = "no_hooks"
-            else:
-                return self.async_create_entry(data=user_input)
+            return self.async_create_entry(data=user_input)
         options = self.config_entry.options
         schema = vol.Schema(
             {
@@ -91,7 +85,7 @@ class RestartHooksOptionsFlow(OptionsFlow):
                     ),
                 ): NumberSelector(
                     NumberSelectorConfig(
-                        min=1, max=20, step=1, mode=NumberSelectorMode.BOX
+                        min=1, max=15, step=1, mode=NumberSelectorMode.BOX
                     )
                 ),
                 vol.Optional(
@@ -103,7 +97,7 @@ class RestartHooksOptionsFlow(OptionsFlow):
                     ),
                 ): NumberSelector(
                     NumberSelectorConfig(
-                        min=1, max=20, step=1, mode=NumberSelectorMode.BOX
+                        min=1, max=15, step=1, mode=NumberSelectorMode.BOX
                     )
                 ),
                 vol.Optional(
@@ -120,4 +114,4 @@ class RestartHooksOptionsFlow(OptionsFlow):
                 ),
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
+        return self.async_show_form(step_id="init", data_schema=schema)
