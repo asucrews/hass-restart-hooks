@@ -28,6 +28,7 @@ from .const import (
     PHASE_CLEAN,
     PHASE_RUNNING,
     PHASE_SHUTTING_DOWN,
+    PLATFORMS,
 )
 from .const import DOMAIN as DOMAIN
 from .runner import async_run_hooks
@@ -82,15 +83,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry)
     hass.async_add_shutdown_job(
         HassJob(_async_shutdown_job, "restart_hooks_shutdown"), hass, entry
     )
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(
-    hass: HomeAssistant,  # noqa: ARG001
-    entry: RestartHooksConfigEntry,  # noqa: ARG001
+    hass: HomeAssistant, entry: RestartHooksConfigEntry
 ) -> bool:
     """Unload a Restart Hooks config entry."""
-    return True
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 def _timeout_option(

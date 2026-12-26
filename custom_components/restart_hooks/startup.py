@@ -29,6 +29,7 @@ from .const import (
     REASON_RESTART_OR_REBOOT,
     REASON_UNCLEAN,
 )
+from .issues import raise_hook_issues, raise_unclean_issue
 from .runner import async_run_hooks
 from .store import ShutdownMarker
 
@@ -105,8 +106,20 @@ async def async_handle_startup(
             PHASE_RUNNING, dt_util.utcnow(), data.pre_results, boot_timestamp
         )
     )
-    for listener in list(data.startup_listeners):
-        listener()
+
+    # Pre-hook failures surface as Repairs issues at the next startup (D8):
+    # an issue created during shutdown itself could be lost.
+    marker_at = data.marker.at if data.marker is not None else None
+    raise_hook_issues(hass, "pre", data.pre_results, marker_at or "unknown")
+    if reason == REASON_UNCLEAN and data.marker is not None:
+        # No marker means first install, not a crash: no issue.
+        raise_unclean_issue(hass, marker_at)
+
+    def _refresh_entities() -> None:
+        for listener in list(data.startup_listeners):
+            listener()
+
+    _refresh_entities()
 
     event_data = hook_variables(data)
     hass.bus.async_fire(EVENT_RESTART_HOOKS_STARTED, event_data)
@@ -124,6 +137,12 @@ async def async_handle_startup(
         per_hook_timeout=post_timeout,
         variables=event_data,
     )
+    # Post-hook failures raise a Repairs issue at once (D8): HA is running,
+    # so the issue is saved. Fixed hooks clear their issue.
+    raise_hook_issues(
+        hass, "post", data.post_results, dt_util.utcnow().isoformat()
+    )
+    _refresh_entities()
     # Persist the post results so the status survives another restart.
     marker = await data.store.async_load()
     pre_results = data.pre_results
