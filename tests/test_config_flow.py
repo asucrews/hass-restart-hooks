@@ -1,4 +1,4 @@
-"""Tests for the config flow and options flow (U2)."""
+"""Tests for the config flow and options flow (U2, D15)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from typing import Any
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.restart_hooks.const import (
@@ -59,7 +61,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
 
 
 async def test_options_flow_accepts_empty_hooks(hass: HomeAssistant) -> None:
-    """Options with no hooks save, so the last hook can be removed."""
+    """Options with no hooks save, so the last hook can be removed (N1)."""
     entry = MockConfigEntry(
         domain=DOMAIN, data={}, unique_id=DOMAIN, title="Restart Hooks"
     )
@@ -72,3 +74,36 @@ async def test_options_flow_accepts_empty_hooks(hass: HomeAssistant) -> None:
     assert result["type"] == "create_entry"
     assert result["data"][CONF_PRE_SCRIPTS] == []
     assert result["data"][CONF_POST_SCRIPTS] == []
+    # Explicit empty lists also save: clearing a selection keeps [].
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={CONF_PRE_SCRIPTS: [], CONF_POST_SCRIPTS: []},
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_PRE_SCRIPTS] == []
+    assert result["data"][CONF_POST_SCRIPTS] == []
+
+
+async def test_options_flow_stores_registry_ids(hass: HomeAssistant) -> None:
+    """D15: selected scripts are stored by entity registry id, not entity id."""
+    assert await async_setup_component(
+        hass,
+        "script",
+        {"script": {"probe_one": {"sequence": [{"delay": {"seconds": 1}}]}}},
+    )
+    await hass.async_block_till_done()
+    registry_entry = er.async_get(hass).async_get("script.probe_one")
+    assert registry_entry is not None
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={}, unique_id=DOMAIN, title="Restart Hooks"
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "form"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={CONF_PRE_SCRIPTS: ["script.probe_one"]},
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_PRE_SCRIPTS] == [registry_entry.id]

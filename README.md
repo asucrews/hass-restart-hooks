@@ -20,7 +20,13 @@ Status: in development, not yet released. See
   `blocking=True`, which waits for the run to finish. The service name is the
   script's config key, so renamed script entities keep working. Each hook has
   its own timeout (default 10 s, max 15 s) and the whole pre run is capped
-  (default 15 s, max 15 s) so the shared shutdown window is never eaten up. A
+  (default 15 s, max 15 s) so the shared shutdown window is never eaten up. On
+  top of that, a hard 14 s deadline measured from the shutdown job's start
+  bounds the whole run including cancellation cleanup, so the job always
+  returns by about 15 s; a hook still in flight then is cancelled and recorded
+  as `no_confirmation`. Stage 1 performs no storage write at all: the only
+  shutdown write is the `clean` marker saved at `EVENT_HOMEASSISTANT_FINAL_WRITE`,
+  so a crash, kill, or power loss before that always reads back as unclean. A
   hook that fails or overruns its timeout is cancelled, recorded, and the next
   hook still runs. A hook whose script is already running when its turn comes
   (single-mode script started elsewhere) is recorded as `already_running` and
@@ -64,9 +70,14 @@ Status: in development, not yet released. See
   Assistant storage: a missing marker means the integration was just added
   (`first_start`, clean unknown). A marker left by a killed shutdown means the
   last shutdown was `unclean` (crash, power loss, container kill). Otherwise a
-  version change means `core_update`, a changed host boot timestamp means
+  version change means `core_update` (this also covers downgrades and rollbacks,
+  which change the version too), a changed host boot timestamp means
   `host_reboot`, and anything else means `restart` (`restart_or_reboot` when the
-  boot time is unknown).
+  boot time is unknown). The Supervisor may not have reported the host boot time
+  yet when startup runs, so the startup sequence retries it for up to 30 s after
+  `EVENT_HOMEASSISTANT_STARTED` (post hooks wait for this). Installs without a
+  Supervisor never have a boot time and always report `restart_or_reboot` for a
+  clean non-update restart.
 - **Post-startup hooks** run once per Home Assistant start, after
   `EVENT_HOMEASSISTANT_STARTED`, in order, each with its own timeout (default
   120 s). They receive `reason`, `clean` and `previous_version` as script
@@ -74,8 +85,12 @@ Status: in development, not yet released. See
   before they run, so automations can use it too. Reloading the integration
   does not re-run the startup sequence: the last reason stands.
 - **Repairs issues**: one warning issue per failed hook (`pre_<script>` /
-  `post_<script>`), cleared when that hook next succeeds; plus one persistent
-  issue after an unclean shutdown, which you dismiss.
+  `post_<script>`), cleared only when that hook next succeeds. Outstanding
+  failures are kept in Home Assistant storage, not just in the issue registry
+  (integration issues do not survive a restart), so every startup re-raises
+  whatever is still open. Post-hook failures raise their issue as soon as that
+  hook ends. Plus one persistent issue after an unclean shutdown, which you
+  dismiss.
 
 ## Entities
 
@@ -93,8 +108,14 @@ One device, "Restart Hooks", with:
 Add the "Restart Hooks" integration once, then pick the hooks in its Options:
 
 - **Pre-restart scripts / Post-startup scripts**: ordered lists of script
-  entities (for example `script.example_pre_hook`). Hooks are plain scripts, so
-  blueprint instances work as usual.
+  entities (for example `script.example_pre_hook`). Hooks are stored by entity
+  registry id, so renaming a script entity afterwards keeps working. Hooks are
+  plain scripts, so blueprint instances work as usual.
+- **Never call restart/stop from a hook**: a post-startup hook that restarts or
+  stops Home Assistant loops the restart (every start triggers another restart).
+  Pre-restart hooks run while the shutdown is already in progress, so stopping
+  there cannot do anything useful either. Use the scripts for notifications,
+  snapshots, and cleanup only.
 - **Timeouts**: per pre-restart hook (default 10 s, max 15 s), total pre-restart
   budget (default 15 s, max 15 s), per post-startup hook (default 120 s, max
   600 s). The hook lists may both be empty; the integration then only records

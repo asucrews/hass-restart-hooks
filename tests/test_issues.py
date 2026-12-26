@@ -1,6 +1,9 @@
-"""Tests for Repairs issue creation and clearing (D8, V1)."""
+"""Tests for Repairs issue creation and clearing (D8, V1, D14)."""
 
 from __future__ import annotations
+
+from typing import Any
+from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
@@ -8,7 +11,9 @@ from homeassistant.helpers import issue_registry as ir
 from custom_components.restart_hooks.const import DOMAIN
 from custom_components.restart_hooks.issues import (
     raise_hook_issues,
+    raise_outstanding_issues,
     raise_unclean_issue,
+    reconcile_outstanding,
 )
 
 
@@ -87,6 +92,83 @@ async def test_skipped_hook_leaves_issue_untouched(
     )
     await hass.async_block_till_done()
     assert _get(hass, "pre_probe_two") is None
+
+
+def test_reconcile_keeps_failures_until_ok() -> None:
+    """The outstanding map keeps failures, clears on ok, ignores skipped."""
+    refs = ["id-one", "id-two", "id-three"]
+    failed = [
+        {"script": "script.one", "status": "timeout", "error": "timeout"},
+        {"script": "script.two", "status": "error", "error": "boom"},
+        {"script": "script.three", "status": "skipped"},
+    ]
+    outstanding = reconcile_outstanding({}, "pre", refs, failed)
+    assert set(outstanding) == {"pre:id-one", "pre:id-two"}
+    assert outstanding["pre:id-one"]["error"] == "timeout"
+    # Shorter results (cancelled run) pair the finished hooks in order.
+    outstanding = reconcile_outstanding(
+        outstanding, "pre", refs, [failed[0]]
+    )
+    assert set(outstanding) == {"pre:id-one", "pre:id-two"}
+    cleared = reconcile_outstanding(
+        outstanding,
+        "pre",
+        refs,
+        [
+            {"script": "script.one", "status": "ok"},
+            {"script": "script.two", "status": "skipped"},
+            {"script": "script.three", "status": "skipped"},
+        ],
+    )
+    assert set(cleared) == {"pre:id-two"}
+
+
+async def test_outstanding_reraises_after_registry_loss(
+    hass: HomeAssistant,
+) -> None:
+    """C6: failures survive a serialized + reloaded issue registry.
+
+    The registry entry is dropped (as happens across restarts for
+    non-persistent issues); re-raising from the Store map brings it back.
+    """
+    outstanding: dict[str, dict[str, Any]] = {
+        "pre:script.x": {
+            "script": "script.x",
+            "status": "timeout",
+            "error": "timeout",
+            "at": "then",
+        }
+    }
+    raise_outstanding_issues(hass, outstanding)
+    await hass.async_block_till_done()
+    reg = ir.async_get(hass)
+    assert reg.async_get_issue(DOMAIN, "pre_x") is not None
+    raw = reg._data_to_save()
+    fresh = ir.IssueRegistry(hass)
+    with patch.object(fresh._store, "async_load", return_value=raw):
+        await fresh._async_load()
+    with patch.object(ir, "async_get", return_value=fresh):
+        # A skipped hook leaves the reloaded issue untouched (still hollow).
+        raise_hook_issues(
+            hass,
+            "pre",
+            [{"script": "script.x", "status": "skipped"}],
+            "now",
+        )
+        issue = fresh.async_get_issue(DOMAIN, "pre_x")
+        assert issue is not None
+        assert not issue.active
+        # Re-raising from the Store map restores the live issue.
+        raise_outstanding_issues(hass, outstanding)
+        issue = fresh.async_get_issue(DOMAIN, "pre_x")
+        assert issue is not None
+        assert issue.active
+        assert issue.translation_placeholders["error"] == "timeout"
+        # ... and losing the registry entry does not lose the failure:
+        # the Store map re-raises it.
+        ir.async_delete_issue(hass, DOMAIN, "pre_x")
+        raise_outstanding_issues(hass, outstanding)
+        assert fresh.async_get_issue(DOMAIN, "pre_x") is not None
 
 
 async def test_unclean_issue_is_persistent(hass: HomeAssistant) -> None:

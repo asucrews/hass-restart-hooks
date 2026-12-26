@@ -340,6 +340,32 @@ async def test_internally_cancelled_hook_is_no_confirmation(
     assert SIGNALS["events"] == [2]
 
 
+async def test_abort_skips_hooks_without_running(
+    hass: HomeAssistant,
+) -> None:
+    """When abort is set (stopping), hooks are skipped, never run (C3)."""
+    await _setup_hook_scripts(hass)
+    results = await async_run_hooks(
+        hass,
+        ["script.probe_one", "script.probe_two"],
+        per_hook_timeout=10,
+        abort=lambda: True,
+    )
+    assert results == [
+        {
+            "script": "script.probe_one",
+            "status": "skipped",
+            "error": "aborted: stopping",
+        },
+        {
+            "script": "script.probe_two",
+            "status": "skipped",
+            "error": "aborted: stopping",
+        },
+    ]
+    assert SIGNALS["events"] == []
+
+
 async def test_stopped_hook_is_no_confirmation_and_next_runs(
     hass: HomeAssistant,
 ) -> None:

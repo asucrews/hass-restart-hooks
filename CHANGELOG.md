@@ -25,3 +25,14 @@ First release.
   hook whose script is already running records `already_running`; skipped
   hooks leave issues alone; empty hook lists allowed; pre timeouts capped at
   15 s; first installs report `first_start` with unknown clean state.
+- Review round (Codex + second reviewer): hook success contract — a hook is
+  `ok` only if the script confirms with an `ok: true` service response,
+  anything else is `no_confirmation`; Stage 1 performs no storage write, the
+  clean marker is saved at final write, and a hard 14 s budget (about 15 s
+  with cleanup) bounds every pre-hook run; outstanding failures persist in
+  storage and are re-raised at every startup until the hook succeeds;
+  post-hook failures raise at once; hook selections are stored by entity
+  registry id (older entity ids migrate on setup); the startup sequence runs
+  as an entry background task so unload and removal cancel it, stops early
+  once a shutdown starts, and overlapping shutdowns share one pre-hook run;
+  hook-level cancellation is recorded without stopping the other hooks.
