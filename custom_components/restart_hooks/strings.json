@@ -37,7 +37,7 @@
     },
     "unclean_shutdown": {
       "title": "Previous shutdown was unclean",
-      "description": "Home Assistant restarted after an unclean shutdown (crash, power loss, or the container was killed) around {when}. Pre-restart hooks did not run. You can dismiss this issue."
+      "description": "Home Assistant restarted after an unclean shutdown (crash, power loss, or the container was killed) around {when}. Pre-restart hooks may not have completed. You can dismiss this issue."
     }
   }
 }

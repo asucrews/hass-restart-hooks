@@ -1,8 +1,10 @@
-"""Integration tests for the Stage 1 shutdown path (D3-D5, V1)."""
+"""Integration tests for the Stage 1 shutdown path (D3-D5, V1, D13)."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from contextlib import suppress
 from typing import Any
 from unittest.mock import patch
@@ -15,6 +17,7 @@ from homeassistant.core import (
     HomeAssistant,
     callback,
 )
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -31,7 +34,7 @@ from custom_components.restart_hooks.const import (
     MAX_PRE_HOOK_TIMEOUT,
     MAX_PRE_TOTAL_TIMEOUT,
     PHASE_CLEAN,
-    PHASE_SHUTTING_DOWN,
+    PHASE_RUNNING,
 )
 from custom_components.restart_hooks.store import RestartHooksStore
 
@@ -182,7 +185,11 @@ def test_timeout_option_clamps_pre_maxima() -> None:
 async def test_pre_hooks_run_and_clean_marker_saved_at_final_write(
     hass: HomeAssistant,
 ) -> None:
-    """Pre hooks run in Stage 1; the clean marker lands at FINAL_WRITE."""
+    """Pre hooks run in Stage 1; the clean marker lands at FINAL_WRITE (D13).
+
+    Stage 1 performs no Store write: between the job and FINAL_WRITE the
+    stored marker is still the running one written at setup.
+    """
     events: list[Any] = []
 
     @callback
@@ -204,14 +211,15 @@ async def test_pre_hooks_run_and_clean_marker_saved_at_final_write(
     ):
         await _async_shutdown_job(hass, entry)
         await hass.async_block_till_done()
-        # Stage 1 wrote the shutting_down marker and ran the hook.
+        # Stage 1 ran the hook but wrote nothing: the marker is still the
+        # running one from setup.
         assert events == [{"n": 1}]
         assert entry.runtime_data.pre_results == [
             {"script": "script.probe_pre", "status": "ok"}
         ]
         mid = await RestartHooksStore(hass).async_load()
         assert mid is not None
-        assert mid.phase == PHASE_SHUTTING_DOWN
+        assert mid.phase == PHASE_RUNNING
 
         hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
         await hass.async_block_till_done()
@@ -251,7 +259,12 @@ async def test_failed_pre_hook_recorded_for_next_startup(
 async def test_cancelled_job_keeps_partial_results(
     hass: HomeAssistant,
 ) -> None:
-    """A cancelled shutdown job keeps finished hooks, not stale results."""
+    """A cancelled shutdown job keeps finished hooks, not stale results.
+
+    The hook in flight when the job is cancelled never confirmed success, so
+    it is recorded as no_confirmation (D12), and the cancellation still
+    propagates to the caller.
+    """
     entry = await _setup_entry(
         hass,
         {
@@ -271,14 +284,20 @@ async def test_cancelled_job_keeps_partial_results(
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
+    assert task.cancelled()
     await hass.async_block_till_done()
     assert data.pre_results == [
-        {"script": "script.probe_pre", "status": "ok"}
+        {"script": "script.probe_pre", "status": "ok"},
+        {
+            "script": "script.probe_slow",
+            "status": "no_confirmation",
+            "error": "interrupted before confirmation",
+        },
     ]
 
 
 async def test_save_failure_still_runs_hooks(hass: HomeAssistant) -> None:
-    """A failing Store save must not skip the pre hooks."""
+    """A failing FINAL_WRITE save must not lose the in-memory results."""
     entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
     with patch.object(
         entry.runtime_data.store,
@@ -286,6 +305,8 @@ async def test_save_failure_still_runs_hooks(hass: HomeAssistant) -> None:
         side_effect=OSError("disk full"),
     ):
         await _async_shutdown_job(hass, entry)
+        await hass.async_block_till_done()
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
         await hass.async_block_till_done()
     assert entry.runtime_data.pre_results == [
         {"script": "script.probe_pre", "status": "ok"}
@@ -317,3 +338,166 @@ async def test_real_stop_runs_hooks_and_saves_clean(
     ]
     # Entry unload during teardown must not trip the fired FINAL_WRITE remover.
     assert "Unable to remove unknown job listener" not in caplog.text
+
+
+async def test_real_stop_bounded_by_shutdown_budget(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+) -> None:
+    """C2: a real hass.async_stop reaches STOP ~14 s with a 30 s hook.
+
+    The hook is cut by the hard 14 s budget (measured from job start), so
+    STOP lands within 15 s plus a small tolerance.
+    """
+    await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.probe_slow"],
+            CONF_PRE_HOOK_TIMEOUT: 60,
+            CONF_PRE_TOTAL_TIMEOUT: 60,
+        },
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    start = time.monotonic()
+    await hass.async_stop()
+    elapsed = time.monotonic() - start
+    assert elapsed >= 13, f"budget wait skipped? stopped in {elapsed:.1f} s"
+    assert elapsed < 16, f"STOP took {elapsed:.1f} s, budget overrun"
+    stored = hass_storage["restart_hooks"]["data"]
+    assert stored["phase"] == "clean"
+    assert stored["pre_results"] == [
+        {
+            "script": "script.probe_slow",
+            "status": "no_confirmation",
+            "error": "shutdown budget spent",
+        }
+    ]
+
+
+async def test_shutdown_job_ignores_slow_store(
+    hass: HomeAssistant,
+) -> None:
+    """D13: Stage 1 performs no Store write, so a slow disk cannot stall it.
+
+    Codex's 16 s overrun was a slow Stage-1 save plus the full 15 s hook
+    wait; with the save gone the job returns on the 14 s budget alone.
+    """
+    entry = await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.probe_slow"],
+            CONF_PRE_HOOK_TIMEOUT: 60,
+            CONF_PRE_TOTAL_TIMEOUT: 60,
+        },
+    )
+    real_save = entry.runtime_data.store.async_save
+
+    async def slow_save(marker: Any) -> None:
+        await asyncio.sleep(2)
+        await real_save(marker)
+
+    start = time.monotonic()
+    with patch.object(entry.runtime_data.store, "async_save", slow_save):
+        await _async_shutdown_job(hass, entry)
+    elapsed = time.monotonic() - start
+    assert elapsed >= 13, f"budget wait skipped? returned in {elapsed:.1f} s"
+    assert elapsed < 15.5, f"job took {elapsed:.1f} s, budget overrun"
+    assert entry.runtime_data.pre_results == [
+        {
+            "script": "script.probe_slow",
+            "status": "no_confirmation",
+            "error": "shutdown budget spent",
+        }
+    ]
+
+
+async def test_overlapping_shutdown_jobs_run_pre_hooks_once(
+    hass: HomeAssistant,
+) -> None:
+    """W2: two overlapping shutdown job calls share one pre-hook run."""
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data)
+
+    hass.bus.async_listen("pre_ran", _record)
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    await asyncio.gather(
+        _async_shutdown_job(hass, entry), _async_shutdown_job(hass, entry)
+    )
+    await hass.async_block_till_done()
+    assert events == [{"n": 1}]
+    assert entry.runtime_data.pre_results == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]
+
+
+async def test_overlapping_real_stops_run_pre_hooks_once(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+) -> None:
+    """W2 end to end: two overlapping hass.async_stop calls run hooks once."""
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data)
+
+    hass.bus.async_listen("pre_ran", _record)
+    await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    await hass.async_start()
+    await hass.async_block_till_done()
+    first = hass.async_create_task(hass.async_stop())
+    await asyncio.sleep(0.5)
+    second = hass.async_create_task(hass.async_stop())
+    await asyncio.gather(first, second, return_exceptions=True)
+    assert events == [{"n": 1}]
+    assert hass_storage["restart_hooks"]["data"]["pre_results"] == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]
+
+
+async def test_shutdown_during_setup_skips_pre_hooks(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """N3: a shutdown that starts mid-setup logs and skips the pre hooks."""
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    assert entry.runtime_data.setup_complete
+    entry.runtime_data.setup_complete = False
+    with caplog.at_level(logging.WARNING, logger="custom_components.restart_hooks"):
+        await _async_shutdown_job(hass, entry)
+    assert "before setup finished" in caplog.text
+    assert entry.runtime_data.pre_results == []
+
+
+async def test_renamed_script_hook_still_confirms(
+    hass: HomeAssistant,
+) -> None:
+    """C7: a script renamed after configuration still runs and confirms.
+
+    Options hold the entity registry id (D15), so the rename is resolved at
+    run time instead of failing the service call.
+    """
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data)
+
+    hass.bus.async_listen("pre_ran", _record)
+    entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
+    registry = er.async_get(hass)
+    old_entry = registry.async_get("script.probe_pre")
+    assert old_entry is not None
+    # The setup migrated the entity id to the registry id (D15).
+    assert entry.options[CONF_PRE_SCRIPTS] == [old_entry.id]
+    registry.async_update_entity("script.probe_pre", new_entity_id="script.renamed")
+    await hass.async_block_till_done()
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    assert events == [{"n": 1}]
+    assert entry.runtime_data.pre_results == [
+        {"script": "script.renamed", "status": "ok"}
+    ]

@@ -6,7 +6,8 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import (
     EntitySelector,
     EntitySelectorConfig,
@@ -54,6 +55,25 @@ class RestartHooksConfigFlow(ConfigFlow, domain=DOMAIN):
         return RestartHooksOptionsFlow()
 
 
+def _registry_ids(
+    hass: HomeAssistant, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Store selected scripts by entity registry id (D15).
+
+    The entity selector returns entity ids; registry ids survive renames, so
+    the flow converts at save time. Unknown ids are kept as-is.
+    """
+    registry = er.async_get(hass)
+    data = dict(user_input)
+    for key in (CONF_PRE_SCRIPTS, CONF_POST_SCRIPTS):
+        converted: list[str] = []
+        for ref in data.get(key, []):
+            entry = registry.async_get(ref)
+            converted.append(entry.id if entry is not None else ref)
+        data[key] = converted
+    return data
+
+
 class RestartHooksOptionsFlow(OptionsFlow):
     """Options flow: ordered pre/post hook scripts and timeouts."""
 
@@ -62,7 +82,7 @@ class RestartHooksOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            return self.async_create_entry(data=_registry_ids(self.hass, user_input))
         options = self.config_entry.options
         schema = vol.Schema(
             {

@@ -1,9 +1,10 @@
 """Persistent shutdown marker for the Restart Hooks integration.
 
-The marker is the only state that crosses a restart. It is written in Stage 1
-of shutdown (which always runs for a graceful shutdown) and updated at
-FINAL_WRITE, so a crash, kill or power loss always leaves either no marker or
-a ``shutting_down`` marker behind.
+The marker is the only state that crosses a restart. The clean marker is the
+only shutdown write (D13), saved at FINAL_WRITE; a crash, kill or power loss
+before that leaves the ``running`` marker behind, which always means unclean.
+Outstanding hook failures travel in the marker too, so they are re-raised
+after every restart (D14).
 """
 
 from __future__ import annotations
@@ -19,7 +20,12 @@ from .const import STORAGE_KEY, STORAGE_VERSION
 
 @dataclass
 class ShutdownMarker:
-    """What the previous shutdown (or the running session) left behind."""
+    """What the previous shutdown (or the running session) left behind.
+
+    ``outstanding`` maps ``"<pre|post>:<hook ref>"`` to the last failing
+    result for hooks that never ran ok since (D14). Failures live here, not
+    only in the issue registry, so they are re-raised after every restart.
+    """
 
     phase: str
     at: str | None = None
@@ -27,6 +33,7 @@ class ShutdownMarker:
     boot_timestamp: str | None = None
     pre_results: list[dict[str, Any]] = field(default_factory=list)
     post_results: list[dict[str, Any]] = field(default_factory=list)
+    outstanding: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class RestartHooksStore:
@@ -48,6 +55,7 @@ class RestartHooksStore:
             boot_timestamp=data.get("boot_timestamp"),
             pre_results=list(data.get("pre_results") or []),
             post_results=list(data.get("post_results") or []),
+            outstanding=dict(data.get("outstanding") or {}),
         )
 
     async def async_save(self, marker: ShutdownMarker) -> None:

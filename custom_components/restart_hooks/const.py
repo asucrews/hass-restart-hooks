@@ -26,6 +26,21 @@ DEFAULT_POST_HOOK_TIMEOUT: Final = 120.0
 MAX_PRE_HOOK_TIMEOUT: Final = 15.0
 MAX_PRE_TOTAL_TIMEOUT: Final = 15.0
 
+# Shutdown job budget (D13): hooks must finish by job start + this, then a
+# bounded wait lets an in-flight hook cancel so the job always returns ~15 s.
+JOB_HOOK_BUDGET: Final = 14.0
+JOB_CLEANUP_WAIT: Final = 1.0
+# Bounded wait when cancelling a running startup task at shutdown or removal.
+STARTUP_CANCEL_WAIT: Final = 1.0
+# After STARTED, retry the Supervisor boot time this long before computing
+# the restart reason (N4); post hooks wait for it.
+BOOT_RETRY_TIMEOUT: Final = 30.0
+BOOT_RETRY_INTERVAL: Final = 1.0
+
+# Marker store identity. Version 2 added the outstanding-failures map.
+STORAGE_KEY: Final = "restart_hooks"
+STORAGE_VERSION: Final = 2
+
 # Marker phases persisted in the Store across restarts.
 PHASE_SHUTTING_DOWN: Final = "shutting_down"
 PHASE_CLEAN: Final = "clean"
@@ -41,6 +56,3 @@ REASON_FIRST_START: Final = "first_start"
 
 # Event fired with the restart data before the post hooks run.
 EVENT_RESTART_HOOKS_STARTED: Final = "restart_hooks_started"
-
-STORAGE_KEY: Final = "restart_hooks"
-STORAGE_VERSION: Final = 1

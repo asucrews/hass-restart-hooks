@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -12,31 +14,39 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import (
     EVENT_HOMEASSISTANT_FINAL_WRITE,
-    CoreState,
     Event,
     HassJob,
     HomeAssistant,
     callback,
 )
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_POST_SCRIPTS,
     CONF_PRE_HOOK_TIMEOUT,
     CONF_PRE_SCRIPTS,
     CONF_PRE_TOTAL_TIMEOUT,
     DEFAULT_PRE_HOOK_TIMEOUT,
     DEFAULT_PRE_TOTAL_TIMEOUT,
+    JOB_CLEANUP_WAIT,
+    JOB_HOOK_BUDGET,
     MAX_PRE_HOOK_TIMEOUT,
     MAX_PRE_TOTAL_TIMEOUT,
     PHASE_CLEAN,
     PHASE_RUNNING,
-    PHASE_SHUTTING_DOWN,
     PLATFORMS,
+    STARTUP_CANCEL_WAIT,
 )
 from .const import DOMAIN as DOMAIN
-from .runner import async_run_hooks
-from .startup import _listen_once, async_schedule_startup, determine_reason
+from .issues import reconcile_outstanding
+from .runner import STATUS_NO_CONFIRMATION, _resolve_hook, async_run_hooks
+from .startup import (
+    _listen_once,
+    async_schedule_startup,
+    determine_reason,
+)
 from .store import RestartHooksStore, ShutdownMarker
 
 LOG = logging.getLogger(__name__)
@@ -46,6 +56,9 @@ LOG = logging.getLogger(__name__)
 # the sequence again.
 _SESSION_STARTUP_DONE = "startup_done"
 _SESSION_DATA = "data"
+# Set once per HA session when the Stage 1 shutdown job runs. A second
+# overlapping stop returns at once instead of running the pre hooks again.
+_SESSION_SHUTDOWN_STARTED = "shutdown_started"
 
 _boot_warning_logged = False
 
@@ -61,7 +74,10 @@ class RestartHooksData:
     previous_version: str | None = None
     pre_results: list[dict[str, Any]] = field(default_factory=list)
     post_results: list[dict[str, Any]] = field(default_factory=list)
+    outstanding: dict[str, dict[str, Any]] = field(default_factory=dict)
     startup_listeners: list[Callable[[], None]] = field(default_factory=list)
+    startup_task: asyncio.Task[None] | None = None
+    setup_complete: bool = False
 
 
 type RestartHooksConfigEntry = ConfigEntry[RestartHooksData]
@@ -74,6 +90,44 @@ def _session(hass: HomeAssistant) -> dict[str, Any]:
         record = {}
         hass.data[DOMAIN] = record
     return record
+
+
+def _migrate_hook_refs(
+    options: dict[str, Any], registry: er.EntityRegistry
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Map configured entity ids to entity registry ids (D15).
+
+    The options flow stores registry ids, which survive renames; options
+    written by older versions hold entity ids and are migrated here.
+    Returns the (possibly unchanged) options and an old-ref -> id map.
+    """
+    ref_map: dict[str, str] = {}
+    new_options = dict(options)
+    for key in (CONF_PRE_SCRIPTS, CONF_POST_SCRIPTS):
+        refs = list(options.get(key, []))
+        new_refs: list[str] = []
+        for ref in refs:
+            entry = registry.async_get(ref) if "." in str(ref) else None
+            if entry is not None and entry.id != ref:
+                ref_map[str(ref)] = entry.id
+                new_refs.append(entry.id)
+            else:
+                new_refs.append(ref)
+        new_options[key] = new_refs
+    return new_options, ref_map
+
+
+def _migrate_outstanding_keys(
+    outstanding: dict[str, dict[str, Any]], ref_map: dict[str, str]
+) -> dict[str, dict[str, Any]]:
+    """Rewrite outstanding-failure keys for migrated hook refs (D15)."""
+    if not ref_map:
+        return dict(outstanding)
+    migrated: dict[str, dict[str, Any]] = {}
+    for key, item in outstanding.items():
+        hook, _, ref = key.partition(":")
+        migrated[f"{hook}:{ref_map.get(ref, ref)}"] = item
+    return migrated
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry) -> bool:
@@ -93,8 +147,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry)
         # Set up again before the first startup finished (e.g. a reload
         # while still starting): keep the session record instead of
         # re-reading the Store, which holds this very session's marker.
-        # Unloading the old entry removed its STARTED listener, unless a
-        # startup task is already pending, so register again if needed.
+        # The startup sequence is scheduled exactly once: now if HA is
+        # already running (C8), otherwise on STARTED unless a task is
+        # already pending.
         data = session[_SESSION_DATA]
         entry.runtime_data = data
         LOG.info(
@@ -102,16 +157,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry)
             data.reason,
             data.clean,
         )
-        if hass.state is not CoreState.running:
-            remove_started_listener = async_schedule_startup(hass, entry)
-            if remove_started_listener is not None:
-                entry.async_on_unload(remove_started_listener)
+        remove_started_listener = async_schedule_startup(hass, entry)
+        if remove_started_listener is not None:
+            entry.async_on_unload(remove_started_listener)
     else:
         store = RestartHooksStore(hass)
         marker = await store.async_load()
         data = RestartHooksData(store=store, marker=marker)
         entry.runtime_data = data
         session[_SESSION_DATA] = data
+        # D15: options hold registry ids; migrate entity ids from older versions.
+        registry = er.async_get(hass)
+        new_options, ref_map = _migrate_hook_refs(dict(entry.options), registry)
+        if ref_map:
+            hass.config_entries.async_update_entry(entry, options=new_options)
+        data.outstanding = _migrate_outstanding_keys(
+            dict(marker.outstanding) if marker is not None else {}, ref_map
+        )
         boot_timestamp = _async_boot_timestamp(hass)
         data.reason, data.clean = determine_reason(
             marker, HA_VERSION, boot_timestamp
@@ -119,17 +181,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry)
         data.previous_version = marker.version if marker is not None else None
         if marker is not None:
             # The results of the shutdown that just happened belong to this startup.
+            # An empty post list must not overwrite stored results (N6).
             data.pre_results = [dict(result) for result in marker.pre_results]
+            data.post_results = [dict(result) for result in marker.post_results]
         LOG.info(
             "Restart Hooks: previous shutdown clean=%s, reason=%s",
             data.clean,
             data.reason,
         )
         # Mark this session running at once, so an old marker can never make a
-        # later crash look clean (D5). Refreshed after STARTED (boot may appear).
+        # later crash look clean. Refreshed after STARTED (boot may appear).
         await store.async_save(
             _shutdown_marker(
-                PHASE_RUNNING, dt_util.utcnow(), data.pre_results, boot_timestamp
+                PHASE_RUNNING,
+                dt_util.utcnow(),
+                data.pre_results,
+                data.post_results,
+                data.outstanding,
+                boot_timestamp,
             )
         )
         remove_started_listener = async_schedule_startup(hass, entry)
@@ -141,6 +210,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry)
         )
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    data.setup_complete = True
     return True
 
 
@@ -148,6 +218,11 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: RestartHooksConfigEntry
 ) -> bool:
     """Unload a Restart Hooks config entry."""
+    # getattr: setup may never have run, and HA drops runtime_data on unload.
+    data = getattr(entry, "runtime_data", None)
+    if data is not None:
+        # Stop a running startup (post-hook) task before the platforms go.
+        await async_cancel_startup(data)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
@@ -160,6 +235,12 @@ async def async_remove_entry(
     Without this, re-adding the integration after an HA restart would read
     the leftover ``running`` marker and report a false crash.
     """
+    # getattr: HA drops runtime_data when the entry unloads before removal.
+    data = getattr(entry, "runtime_data", None)
+    if data is not None:
+        # Removal runs after unload, but cancel explicitly so no orphaned
+        # startup task can recreate the store file after it is deleted.
+        await async_cancel_startup(data)
     store = RestartHooksStore(hass)
     try:
         await store.async_remove()
@@ -169,6 +250,22 @@ async def async_remove_entry(
         if domain == DOMAIN:
             ir.async_delete_issue(hass, domain, issue_id)
     hass.data.pop(DOMAIN, None)
+
+
+async def async_cancel_startup(data: RestartHooksData) -> None:
+    """Cancel the background startup task and wait for it to settle (bounded).
+
+    Called at shutdown before the pre hooks (C3/C4), on unload and on removal
+    so no orphaned task can run post hooks or write the Store afterwards.
+    """
+    task = data.startup_task
+    data.startup_task = None
+    if task is None or task.done():
+        return
+    task.cancel()
+    await asyncio.wait((task,), timeout=STARTUP_CANCEL_WAIT)
+    if not task.done():
+        LOG.warning("Restart Hooks startup task did not stop; continuing anyway")
 
 
 def _timeout_option(
@@ -229,6 +326,8 @@ def _shutdown_marker(
     phase: str,
     at: datetime,
     pre_results: list[dict[str, Any]],
+    post_results: list[dict[str, Any]],
+    outstanding: dict[str, dict[str, Any]],
     boot_timestamp: str | None,
 ) -> ShutdownMarker:
     """Build the marker saved across the restart."""
@@ -238,21 +337,141 @@ def _shutdown_marker(
         version=HA_VERSION,
         boot_timestamp=boot_timestamp,
         pre_results=[dict(result) for result in pre_results],
+        post_results=[dict(result) for result in post_results],
+        outstanding={key: dict(item) for key, item in outstanding.items()},
     )
+
+
+async def _pre_sequence(
+    hass: HomeAssistant,
+    data: RestartHooksData,
+    refs: list[str],
+    per_hook_timeout: float,
+    total_timeout: float,
+    state: dict[str, bool],
+) -> None:
+    """Run the pre hooks; the caller enforces the hard shutdown budget (D13).
+
+    Results are appended to ``data.pre_results`` and reconciled into
+    ``data.outstanding`` as each hook ends, so a cancelled run keeps partial
+    results. An in-flight hook cut by the caller's bound never confirmed
+    success, so it is recorded as no_confirmation (D12), not ok. Never
+    raises except CancelledError.
+    """
+    # (hook ref, recorded script name) for the hook currently running. The
+    # recorded name resolves registry ids to entity ids, like run_one_hook.
+    current: tuple[str, str] | None = None
+
+    def _started(ref: str) -> None:
+        nonlocal current
+        try:
+            _, _, entity_id = _resolve_hook(hass, ref)
+        except (ValueError, AttributeError):
+            entity_id = None
+        current = (ref, entity_id or ref)
+
+    def _progress(result: dict[str, Any]) -> None:
+        nonlocal current
+        data.pre_results.append(result)
+        ref = current[0] if current is not None else str(result.get("script", ""))
+        data.outstanding = reconcile_outstanding(
+            data.outstanding, "pre", [ref], [result]
+        )
+        current = None
+
+    try:
+        await async_run_hooks(
+            hass,
+            refs,
+            per_hook_timeout=per_hook_timeout,
+            total_timeout=total_timeout,
+            started=_started,
+            progress=_progress,
+        )
+    except asyncio.CancelledError:
+        if current is not None:
+            ref, script = current
+            cut: dict[str, Any] = {
+                "script": script,
+                "status": STATUS_NO_CONFIRMATION,
+                "error": (
+                    "shutdown budget spent"
+                    if state.get("budget_spent")
+                    else "interrupted before confirmation"
+                ),
+            }
+            data.pre_results.append(cut)
+            data.outstanding = reconcile_outstanding(
+                data.outstanding, "pre", [ref], [cut]
+            )
+            current = None
+        raise
+    except Exception:  # noqa: BLE001 - one bad sequence never fails shutdown
+        LOG.exception("Restart Hooks: pre-hook sequence failed")
 
 
 async def _async_shutdown_job(
     hass: HomeAssistant, entry: RestartHooksConfigEntry
 ) -> None:
-    """Stage 1 shutdown job: save the marker and run the pre-restart hooks.
+    """Stage 1 shutdown job: run the pre-restart hooks, then save clean.
 
     Registered with ``hass.async_add_shutdown_job`` (Stage 1 of shutdown, 20 s
     shared), never as an ``EVENT_HOMEASSISTANT_STOP`` listener: scripts are
     stopped there and later script runs silently do nothing.
+
+    The clean marker saved at FINAL_WRITE is the only shutdown write (D13).
+    The pre-hook run is bounded by a hard deadline measured from job start so
+    the job always returns by ~15 s, cancellation cleanup included.
     """
     data = entry.runtime_data
+    session = _session(hass)
+    if session.get(_SESSION_SHUTDOWN_STARTED):
+        # Overlapping shutdown calls share one pre-hook run (core's re-entry
+        # guard only starts after Stage 1).
+        return
+    session[_SESSION_SHUTDOWN_STARTED] = True
+    job_start = time.monotonic()
+
+    async def _save_clean() -> None:
+        try:
+            await data.store.async_save(
+                _shutdown_marker(
+                    PHASE_CLEAN,
+                    dt_util.utcnow(),
+                    data.pre_results,
+                    data.post_results,
+                    data.outstanding,
+                    _async_boot_timestamp(hass),
+                )
+            )
+        except Exception:  # noqa: BLE001 - the hooks already ran; log it
+            LOG.exception("Restart Hooks: could not save the clean marker")
+
+    @callback
+    def _save_clean_marker(_event: Event) -> None:
+        hass.async_create_task(_save_clean())
+
+    # Register the FINAL_WRITE listener first, before any await: it is the
+    # only shutdown write.
+    entry.async_on_unload(
+        _listen_once(hass, EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker)
+    )
+
+    # A startup (post-hook) task still running is cancelled before the pre
+    # hooks, so post hooks never continue into the shutdown.
+    await async_cancel_startup(data)
+
+    if not data.setup_complete:
+        # The entry was still setting up when the shutdown started; its
+        # scripts may not exist yet, so the pre hooks are skipped.
+        LOG.warning(
+            "Restart Hooks: shutdown started before setup finished; "
+            "pre hooks skipped"
+        )
+        return
+
     options = dict(entry.options)
-    pre_scripts: list[str] = list(options.get(CONF_PRE_SCRIPTS, []))
+    pre_scripts: list[str] = [str(ref) for ref in options.get(CONF_PRE_SCRIPTS, [])]
     per_hook_timeout = _timeout_option(
         options,
         CONF_PRE_HOOK_TIMEOUT,
@@ -265,46 +484,43 @@ async def _async_shutdown_job(
         DEFAULT_PRE_TOTAL_TIMEOUT,
         MAX_PRE_TOTAL_TIMEOUT,
     )
-    boot_timestamp = _async_boot_timestamp(hass)
 
-    # Start fresh: if this job is cancelled (Stage 1 timeout), the FINAL_WRITE
-    # listener below saves whatever hooks finished, not the previous run's.
+    # Start fresh: if this job is cancelled, FINAL_WRITE saves whatever hooks
+    # finished, not the previous run's results.
     data.pre_results = []
 
-    # The clean marker is saved at FINAL_WRITE (D5). The actual disk write of
-    # a Store save made there can only be lost if the shutdown is killed
-    # during Stage 3, which then correctly leaves this shutting_down marker.
+    # Set when the sequence is cut by the budget (not by job cancellation),
+    # so the in-flight hook is recorded with the right reason.
+    state: dict[str, bool] = {}
+    seq = asyncio.ensure_future(
+        _pre_sequence(
+            hass, data, pre_scripts, per_hook_timeout, total_timeout, state
+        )
+    )
+
+    def _silence(task: asyncio.Task[None]) -> None:
+        if task.done() and not task.cancelled():
+            task.exception()
+
+    seq.add_done_callback(_silence)
     try:
-        await data.store.async_save(
-            _shutdown_marker(
-                PHASE_SHUTTING_DOWN, dt_util.utcnow(), [], boot_timestamp
+        budget_left = max(0.0, JOB_HOOK_BUDGET - (time.monotonic() - job_start))
+        await asyncio.wait_for(asyncio.shield(seq), timeout=budget_left)
+    except TimeoutError:
+        state["budget_spent"] = True
+        LOG.warning(
+            "Restart Hooks: pre hooks exceeded the shutdown budget; cancelling"
+        )
+        seq.cancel()
+        await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
+        if not seq.done():
+            LOG.error(
+                "Restart Hooks: pre-hook sequence did not stop; "
+                "continuing shutdown without it"
             )
-        )
-    except Exception:  # noqa: BLE001 - a failing save must not skip the hooks
-        LOG.exception(
-            "Restart Hooks: could not save the shutdown marker; hooks still run"
-        )
-
-    @callback
-    def _save_clean_marker(_event: Event) -> None:
-        hass.async_create_task(
-            data.store.async_save(
-                _shutdown_marker(
-                    PHASE_CLEAN, dt_util.utcnow(), data.pre_results, boot_timestamp
-                )
-            )
-        )
-
-    entry.async_on_unload(
-        _listen_once(hass, EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker)
-    )
-
-    # Results are appended to data.pre_results as each hook ends, and persisted
-    # by the FINAL_WRITE listener above (D5).
-    await async_run_hooks(
-        hass,
-        pre_scripts,
-        per_hook_timeout=per_hook_timeout,
-        total_timeout=total_timeout,
-        progress=data.pre_results.append,
-    )
+    except asyncio.CancelledError:
+        # The job itself is being cancelled (Stage 1 timeout): stop the
+        # sequence too before propagating.
+        seq.cancel()
+        await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
+        raise

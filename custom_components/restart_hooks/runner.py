@@ -59,13 +59,16 @@ async def async_run_hooks(
     variables: dict[str, Any] | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
     started: Callable[[str], None] | None = None,
+    abort: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Run scripts in order and return one result dict per script.
 
     ``total_timeout`` caps the whole run; hooks left when the budget is spent
     are recorded as skipped. ``progress`` is called with each result as soon
     as its hook ends (so a cancelled run keeps partial results) and
-    ``started`` with the entity id before each hook attempt.
+    ``started`` with the hook ref before each hook attempt. When ``abort``
+    returns True the remaining hooks are recorded as skipped without running:
+    post hooks pass ``hass.is_stopping`` so they never continue into shutdown.
     """
     results: list[dict[str, Any]] = []
     deadline: float | None = None
@@ -78,6 +81,15 @@ async def async_run_hooks(
             progress(result)
 
     for ref in scripts:
+        if abort is not None and abort():
+            _record(
+                {
+                    "script": ref,
+                    "status": STATUS_SKIPPED,
+                    "error": "aborted: stopping",
+                }
+            )
+            continue
         timeout = per_hook_timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()

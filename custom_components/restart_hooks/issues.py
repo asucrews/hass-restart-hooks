@@ -11,6 +11,7 @@ from homeassistant.helpers.issue_registry import (
     async_create_issue,
     async_delete_issue,
 )
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .runner import (
@@ -83,6 +84,77 @@ def raise_hook_issues(
             )
         elif status == STATUS_OK:
             async_delete_issue(hass, DOMAIN, issue_id)
+
+
+def outstanding_key(hook: str, ref: str) -> str:
+    """Return the Store key for one hook's outstanding failure (D14)."""
+    return f"{hook}:{ref}"
+
+
+def reconcile_outstanding(
+    outstanding: dict[str, dict[str, Any]],
+    hook: str,
+    refs: list[str],
+    results: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Merge hook results into the outstanding-failures map (D14).
+
+    A hook that ran ok clears its entry; a failed, timed-out, unconfirmed or
+    already-running hook stores its latest failure; a skipped hook changes
+    nothing. ``refs`` and ``results`` are paired in order. Returns a new map.
+    """
+    updated = dict(outstanding)
+    # Lengths can differ when a run is cancelled mid-hook; zip pairs the
+    # hooks that actually finished, in order.
+    for ref, result in zip(refs, results, strict=False):
+        key = outstanding_key(hook, ref)
+        status = result.get("status")
+        if status == STATUS_OK:
+            updated.pop(key, None)
+        elif status in _FAILED_STATUSES:
+            updated[key] = {
+                "script": str(result.get("script", ref)),
+                "status": str(status),
+                "error": str(result.get("error", "unknown error")),
+                "at": dt_util.utcnow().isoformat(),
+            }
+    return updated
+
+
+def raise_outstanding_issues(
+    hass: HomeAssistant, outstanding: dict[str, dict[str, Any]]
+) -> None:
+    """Re-raise a Repairs issue for every outstanding failure (D14).
+
+    Integration issues are not persistent across restarts, so the Store map
+    is the source of truth: every startup re-raises whatever is still open.
+    """
+    for key, item in outstanding.items():
+        hook = key.partition(":")[0]
+        if hook not in ("pre", "post"):
+            continue
+        entity_id = str(item.get("script", "unknown"))
+        error = str(item.get("error", "unknown error"))
+        LOG.warning(
+            "Restart Hooks %s hook %s still failing (%s); raising Repairs issue",
+            hook,
+            entity_id,
+            error,
+        )
+        async_create_issue(
+            hass,
+            DOMAIN,
+            _issue_id(hook, entity_id),
+            is_fixable=False,
+            is_persistent=False,
+            severity=IssueSeverity.WARNING,
+            translation_key=f"{hook}_hook_failed",
+            translation_placeholders={
+                "script": entity_id,
+                "error": error,
+                "when": str(item.get("at", "unknown")),
+            },
+        )
 
 
 def raise_unclean_issue(hass: HomeAssistant, when: str | None) -> None:
