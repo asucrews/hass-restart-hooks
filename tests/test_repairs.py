@@ -14,6 +14,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.restart_hooks import (
+    _SESSION_DATA,
     _owner,
     _shutdown_marker,
     _store_save,
@@ -186,6 +187,40 @@ async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
     assert f"pre:{ref}" not in stored.outstanding
     assert f"post:{ref}" in stored.outstanding
     assert f"post:{ref}-extra" in stored.outstanding
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
+
+
+async def test_fix_flow_clears_session_record_after_unload(
+    hass: HomeAssistant,
+) -> None:
+    """Item 2: unload → Fix → re-setup does not resurrect the failure.
+
+    The session record outlives the unload; if the clear only pops the
+    entry's runtime data, the re-setup reuses the stale record and the
+    warning comes back.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+    result = await manager.async_configure(result["flow_id"], {})
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+
+    record = hass.data.get(DOMAIN)
+    assert f"pre:{ref}" not in record[_SESSION_DATA].outstanding
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert f"pre:{ref}" not in stored.outstanding
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert f"pre:{ref}" not in entry.runtime_data.outstanding
+    assert f"post:{ref}" in entry.runtime_data.outstanding
     assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
 
 

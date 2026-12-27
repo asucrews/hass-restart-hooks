@@ -13,7 +13,7 @@ from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
-from . import _owner, _owner_locked
+from . import _SESSION_DATA, RestartHooksData, _owner, _owner_locked
 from .const import DOMAIN, SAVE_DRAIN_TIMEOUT
 from .issues import hook_issue_id
 from .store import RestartHooksStore
@@ -36,6 +36,30 @@ def _backs_issue(hass: HomeAssistant, key: str, issue_id: str) -> bool:
     return hook in ("pre", "post") and hook_issue_id(hass, hook, ref) == issue_id
 
 
+def _live_data_objects(hass: HomeAssistant) -> list[RestartHooksData]:
+    """Every runtime-data object that can hold outstanding failures.
+
+    Entry reloads share one session record, but an unloaded entry's
+    runtime_data may be gone while the session record still holds the
+    failure: the clear must pop from both, or a re-setup resurrects the
+    failure and its warning.
+    """
+    seen: set[int] = set()
+    datas: list[RestartHooksData] = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        data = getattr(entry, "runtime_data", None)
+        if isinstance(data, RestartHooksData) and id(data) not in seen:
+            seen.add(id(data))
+            datas.append(data)
+    record = hass.data.get(DOMAIN)
+    if isinstance(record, dict):
+        data = record.get(_SESSION_DATA)
+        if isinstance(data, RestartHooksData) and id(data) not in seen:
+            seen.add(id(data))
+            datas.append(data)
+    return datas
+
+
 class ClearHookWarningFlow(RepairsFlow):
     """Confirm once, then clear one hook failure warning."""
 
@@ -46,12 +70,10 @@ class ClearHookWarningFlow(RepairsFlow):
     async def _backed_by_failure(self) -> bool:
         """Whether the issue's failure is still outstanding (runtime or store)."""
         hass = self.hass
-        for entry in hass.config_entries.async_entries(DOMAIN):
-            outstanding = getattr(
-                getattr(entry, "runtime_data", None), "outstanding", None
-            )
-            if isinstance(outstanding, dict) and any(
-                _backs_issue(hass, key, self.issue_id) for key in outstanding
+        for data in _live_data_objects(hass):
+            if any(
+                _backs_issue(hass, key, self.issue_id)
+                for key in data.outstanding
             ):
                 return True
         try:
@@ -86,18 +108,13 @@ class ClearHookWarningFlow(RepairsFlow):
         store = RestartHooksStore(hass)
         cleared = False
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT):
-            for entry in hass.config_entries.async_entries(DOMAIN):
-                outstanding = getattr(
-                    getattr(entry, "runtime_data", None), "outstanding", None
-                )
-                if not isinstance(outstanding, dict):
-                    continue
+            for data in _live_data_objects(hass):
                 for key in [
                     key
-                    for key in outstanding
+                    for key in data.outstanding
                     if _backs_issue(hass, key, self.issue_id)
                 ]:
-                    outstanding.pop(key, None)
+                    data.outstanding.pop(key, None)
                     cleared = True
         owner = _owner(hass)
         pending = [
