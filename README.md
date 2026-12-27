@@ -54,7 +54,7 @@ Status: in development, not yet released. See
   ```yaml
   alias: Example pre hook
   sequence:
-    - service: light.turn_on
+    - action: light.turn_on
       target:
         entity_id: light.porch
     - variables:
@@ -67,7 +67,7 @@ Status: in development, not yet released. See
   ```yaml
   alias: Example post hook
   sequence:
-    - service: notify.persistent_notification
+    - action: notify.persistent_notification
       data:
         message: "Started, reason: {{ reason }}, clean: {{ clean }}"
     - variables:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 (unreleased)
+
+Docs only.
+
+- README hook examples use `action:` instead of `service:`.
+
 ## 0.1.0 (unreleased)
 
 First release.
