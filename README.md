@@ -9,8 +9,8 @@ raises a Repairs issue so it gets fixed.
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/custom-components/hacs)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.apache.org/licenses/Apache-2.0)
 
-Status: in development, not yet released. See
-[CHANGELOG.md](CHANGELOG.md) for progress.
+Status: released (install the current release via HACS). See
+[CHANGELOG.md](CHANGELOG.md) for history.
 
 ## How it works
 
