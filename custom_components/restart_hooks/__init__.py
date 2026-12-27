@@ -20,6 +20,7 @@ from homeassistant.core import (
     HomeAssistant,
     callback,
 )
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -106,6 +107,11 @@ class _LifecycleOwner:
     # can tell it belongs to a removed session and must bail out.
     removed: bool = False
     generation: int = 0
+    # Set while async_remove_entry runs. A fresh setup during the removal
+    # (or while old-generation writes are still in flight) raises
+    # ConfigEntryNotReady so HA retries after the removal settled (R2).
+    # Reloads of the same entry bypass the gate: they reuse this owner.
+    removal_in_progress: bool = False
 
 
 _OWNER_KEY = f"{DOMAIN}_owner"
@@ -217,6 +223,21 @@ def _migrate_outstanding_keys(
 
 async def async_setup_entry(hass: HomeAssistant, entry: RestartHooksConfigEntry) -> bool:
     """Set up Restart Hooks from a config entry."""
+    owner = _owner(hass)
+    record = hass.data.get(DOMAIN)
+    fresh = not isinstance(record, dict) or _SESSION_DATA not in record
+    if owner.removal_in_progress or (
+        fresh and any(not task.done() for task in owner.inflight_writes)
+    ):
+        # A replacement entry while the previous removal — or one of its
+        # writes — is still in flight: stay not-ready so HA retries after
+        # it settled. The new entry must never see or mutate the old
+        # owner's state (R2), and its first write must not race a stale
+        # one (R3). Reloads of the same entry bypass this unless a removal
+        # is running: they reuse the session record and owner.
+        raise ConfigEntryNotReady(
+            "Restart Hooks: a previous entry is still being removed"
+        )
     session = _session(hass)
     if session.get(_SESSION_STARTUP_DONE):
         # Entry reload (or re-setup) within the same HA session: the startup
@@ -336,48 +357,59 @@ async def async_remove_entry(
     """
     owner = _owner(hass)
     # Flag and invalidate first: pending saves bail out instead of writing,
-    # and stale in-flight writes carry the old generation.
+    # and stale in-flight writes carry the old generation. The in-progress
+    # flag keeps fresh setups not-ready until the removal settled (R2).
     owner.removed = True
     owner.generation += 1
-    # getattr: HA drops runtime_data when the entry unloads before removal.
-    data = getattr(entry, "runtime_data", None)
-    if data is not None:
-        # Removal runs after unload, but cancel explicitly so no orphaned
-        # startup task can recreate the store file after it is deleted.
-        await async_cancel_startup(data)
-    # Drain in-flight inner writes (including the executor part), bounded:
-    # a write dispatched before removal but completing after it unlinks
-    # what it just wrote, so the unlink below wins (P5).
-    pending = [task for task in list(owner.inflight_writes) if not task.done()]
-    if pending:
-        await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
-        if any(not task.done() for task in pending):
-            LOG.warning(
-                "Restart Hooks: a Store write did not finish; "
-                "it will clean up after itself"
-            )
-    # Unlink under the lock so no save can interleave; proceed without it
-    # (bounded) rather than hang removal behind a stuck write.
-    async with _owner_locked(hass, JOB_HOOK_BUDGET + JOB_CLEANUP_WAIT):
-        store = RestartHooksStore(hass)
-        try:
-            await store.async_remove()
-        except Exception:  # noqa: BLE001 - removal is best effort
-            LOG.exception("Restart Hooks: could not remove the stored marker")
-    # Drop the pending FINAL_WRITE listener: unlike unload (which keeps it
-    # during a shutdown), removal ends the session's shutdown record.
-    remover = owner.final_write_remove
-    owner.final_write_remove = None
-    owner.final_write_pending = False
-    if remover is not None:
-        try:
-            remover()
-        except Exception:  # noqa: BLE001 - removal is best effort
-            LOG.exception("Restart Hooks: could not remove the write listener")
-    for domain, issue_id in list(ir.async_get(hass).issues):
-        if domain == DOMAIN:
-            ir.async_delete_issue(hass, domain, issue_id)
-    hass.data.pop(DOMAIN, None)
+    owner.removal_in_progress = True
+    try:
+        # getattr: HA drops runtime_data when the entry unloads before removal.
+        data = getattr(entry, "runtime_data", None)
+        if data is not None:
+            # Removal runs after unload, but cancel explicitly so no orphaned
+            # startup task can recreate the store file after it is deleted.
+            await async_cancel_startup(data)
+        # Drain in-flight inner writes (including the executor part),
+        # bounded: a write dispatched before removal but completing after it
+        # unlinks what it just wrote, so the unlink below wins (P5).
+        pending = [
+            task for task in list(owner.inflight_writes) if not task.done()
+        ]
+        if pending:
+            await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
+            if any(not task.done() for task in pending):
+                LOG.warning(
+                    "Restart Hooks: a Store write did not finish; "
+                    "it will clean up after itself"
+                )
+        # Unlink under the lock so no save can interleave; proceed without
+        # it (bounded) rather than hang removal behind a stuck write.
+        async with _owner_locked(hass, JOB_HOOK_BUDGET + JOB_CLEANUP_WAIT):
+            store = RestartHooksStore(hass)
+            try:
+                await store.async_remove()
+            except Exception:  # noqa: BLE001 - removal is best effort
+                LOG.exception(
+                    "Restart Hooks: could not remove the stored marker"
+                )
+        # Drop the pending FINAL_WRITE listener: unlike unload (which keeps
+        # it during a shutdown), removal ends the session's shutdown record.
+        remover = owner.final_write_remove
+        owner.final_write_remove = None
+        owner.final_write_pending = False
+        if remover is not None:
+            try:
+                remover()
+            except Exception:  # noqa: BLE001 - removal is best effort
+                LOG.exception(
+                    "Restart Hooks: could not remove the write listener"
+                )
+        for domain, issue_id in list(ir.async_get(hass).issues):
+            if domain == DOMAIN:
+                ir.async_delete_issue(hass, domain, issue_id)
+        hass.data.pop(DOMAIN, None)
+    finally:
+        owner.removal_in_progress = False
 
 
 async def async_cancel_startup(data: RestartHooksData) -> None:

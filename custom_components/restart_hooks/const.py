@@ -37,7 +37,10 @@ HOOK_TURN_OFF_WAIT: Final = 2.0
 STARTUP_CANCEL_WAIT: Final = 1.0
 # Bounded wait on removal for in-flight Store writes to finish (including the
 # executor write), so the unlink after it cannot be undone by a late write.
-SAVE_DRAIN_TIMEOUT: Final = 10.0
+# A write held longer than this outlives the removal; the setup gate (R2)
+# keeps any replacement entry not-ready until it lands, so it can never
+# overwrite the new generation's data (R3).
+SAVE_DRAIN_TIMEOUT: Final = 5.0
 # After STARTED, retry the Supervisor boot time this long before computing
 # the restart reason (N4); post hooks wait for it.
 BOOT_RETRY_TIMEOUT: Final = 30.0

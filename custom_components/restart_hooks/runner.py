@@ -28,6 +28,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, split_entity_id
 from homeassistant.helpers import entity_registry as er
 
@@ -167,11 +168,15 @@ def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
 def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
     """Classify a configured hook ref: ``"ok"``, ``"deleted"`` or ``"disabled"``.
 
-    The check is registry-only, never the state machine: a rename or load
-    gap briefly has no state while the script still exists, and such a hook
-    must keep its outstanding failure (P2). A script deleted from YAML keeps
-    a restored registry entry, but its service is gone — that missing service
-    is the deletion signal. A disabled script (D18) counts as removed.
+    Deletion and disablement are decided by the entity registry: entry gone
+    means deleted (D16), ``disabled_by`` set means disabled (D18). A missing
+    service or state with a live, enabled registry entry is otherwise
+    transient — a rename or load gap (R4) — and the hook stays ``"ok"`` so
+    the failure is kept, not pruned. The one exception is the YAML-deletion
+    placeholder: a restored ``unavailable`` state with no service means the
+    script is gone for good (F2), since a transient gap never leaves a
+    restored state behind. Dispatching a transient hook records an error and
+    keeps the failure; only a later success clears it.
     """
     registry = er.async_get(hass)
     entity_id = er.async_resolve_entity_id(registry, ref)
@@ -190,7 +195,16 @@ def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
         object_id and hass.services.has_service("script", object_id)
     ):
         return "ok"
-    return "deleted"
+    state = hass.states.get(entity_id) if entity_id is not None else None
+    if (
+        state is not None
+        and state.state == "unavailable"
+        and bool(state.attributes.get("restored"))
+    ):
+        # YAML-deleted script: the registry keeps a restored placeholder
+        # entry but the entity and its service are gone for good.
+        return "deleted"
+    return "ok"
 
 
 def hook_script_gone(hass: HomeAssistant, ref: str) -> bool:
@@ -206,12 +220,16 @@ def hook_script_gone(hass: HomeAssistant, ref: str) -> bool:
 async def check_hook_dispatch(
     hass: HomeAssistant, entry_id: str, ref: str
 ) -> str:
-    """Gate one hook invocation: ``"ok"``, or why it must not run (S1).
+    """Gate one hook invocation: ``"ok"``, or why it must not run (S1/R1).
 
-    Under the lifecycle lock, the entry must still be loaded and not
-    removed, and the script ref must still resolve to a live script (S2).
-    Anything else stops the dispatch: a second hook never starts after its
-    entry was removed (P1).
+    Under the lifecycle lock, the owner must not be removed, the entry must
+    exist, be usable and enabled, and the script ref must resolve to a live
+    script. Anything else stops the dispatch: a second hook never starts
+    after its entry was removed (P1), unloaded, or disabled by an earlier
+    hook (R1). Usable means loaded or still setting up — the startup task
+    runs during its own entry's setup, and Stage 1 shutdown jobs run while
+    entries are loaded. Disabled entries stay blocked through a reload's
+    setup via ``disabled_by``.
     """
     from . import _owner
 
@@ -219,8 +237,16 @@ async def check_hook_dispatch(
     async with owner.lock:
         if owner.removed:
             return "removed"
-        if hass.config_entries.async_get_entry(entry_id) is None:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None:
             return "removed"
+        if entry.disabled_by is not None:
+            return "disabled"
+        if entry.state not in (
+            ConfigEntryState.LOADED,
+            ConfigEntryState.SETUP_IN_PROGRESS,
+        ):
+            return "unloaded"
         return classify_hook_ref(hass, ref)
 
 
