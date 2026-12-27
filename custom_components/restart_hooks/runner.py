@@ -184,17 +184,16 @@ def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
 async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
     """Raw script keys from the config and every package, or None if uncertain.
 
-    Positive proof for deletion (D16): only a cleanly loaded config whose
-    script sections lack the key proves a script is gone. Returns None when
-    the config cannot be read (missing file, parse error, loader failure),
-    when any package fails to load or merge, when a present
-    ``homeassistant:``, ``packages:``, package-body or ``script`` section
-    is not a mapping (only a missing key means "none"), when a script body
-    is not a mapping, when the config names scripts but the ``script``
-    domain is not set up in this session (validation failed), or for any
-    other structural surprise — callers must treat the script as transient
-    then, never deleted. An empty clean read still prunes: with no script
-    content configured there is nothing to set up. Reads with HA's own YAML loader (executor offload, ``!include``
+    Positive proof for deletion (D16): the ``script`` domain must be set up
+    in this session and a clean read must yield a NON-EMPTY key set that
+    lacks the key. Returns None when the config cannot be read (missing
+    file, parse error, loader failure), when any package fails to load or
+    merge, when a present ``homeassistant:``, ``packages:``, package-body
+    or ``script`` section is not a mapping (only a missing key means
+    "none"), when a script body is not a mapping, when the ``homeassistant:``
+    section fails HA's own core config schema, when the domain is not set
+    up, when the key set is empty, or for any other structural surprise —
+    callers must treat the script as transient then, never deleted. Reads with HA's own YAML loader (executor offload, ``!include``
     support), enumerates sections with HA's own ``config_per_platform``
     helper (so labeled ``script <label>`` sections count), and gathers keys
     from the main config and every raw package BEFORE merging (merging can
@@ -210,6 +209,7 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
     from homeassistant.config import load_yaml_config_file, merge_packages_config
     from homeassistant.const import CONF_PACKAGES
     from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN
+    from homeassistant.core_config import CORE_CONFIG_SCHEMA
     from homeassistant.util.yaml.loader import Secrets
 
     try:
@@ -235,6 +235,17 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
     if not isinstance(core, dict):
         LOG.debug("Restart Hooks: homeassistant section is not a mapping")
         return None
+    if HOMEASSISTANT_DOMAIN in raw:
+        # A misplaced block (e.g. script: indented under homeassistant:) is
+        # rejected by HA's full-startup validation, but script.reload only
+        # validates the script domain — so the reload can succeed while the
+        # key read goes empty or partial. Validate with HA's own core
+        # schema (in the executor) so such configs never prune.
+        try:
+            await hass.loop.run_in_executor(None, CORE_CONFIG_SCHEMA, core)
+        except Exception:  # noqa: BLE001 - invalid core section, keep
+            LOG.debug("Restart Hooks: homeassistant section is invalid")
+            return None
     packages = core.get(CONF_PACKAGES, {})
     if not isinstance(packages, dict):
         LOG.debug("Restart Hooks: packages section is not a mapping")
@@ -249,13 +260,13 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
         if package_keys is None:
             return None
         keys |= package_keys
-    if keys and "script" not in hass.config.components:
-        # G1: the config names scripts but the domain is not up. Validation
-        # failed (or setup never finished), so nothing here proves a
-        # deletion. An empty clean read still prunes: with no script content
-        # configured there is nothing to set up, so an absent domain is
-        # expected rather than a failure.
-        LOG.debug("Restart Hooks: script domain is not set up")
+    if "script" not in hass.config.components or not keys:
+        # Config-based deletion proof needs a live domain AND a non-empty
+        # key set. A failed or never-loaded domain, or an empty read
+        # (misplaced section, typo'd key, unloaded scripts), proves
+        # nothing: callers keep. Deletion still prunes through the
+        # registry (entry gone), disablement, or unconfiguration.
+        LOG.debug("Restart Hooks: no deletion proof (domain or keys)")
         return None
     flagged: list[tuple[str, str | None, str]] = []
 
