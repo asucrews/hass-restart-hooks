@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -176,6 +177,14 @@ def _clean_marker(**kwargs: Any) -> ShutdownMarker:
         boot_timestamp="boot-1",
         **kwargs,
     )
+
+
+def _write_files(base: Path, files: dict[str, str]) -> None:
+    """Write real config files (for !include_dir_named packages)."""
+    for name, body in files.items():
+        path = base / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
 
 
 async def test_first_install_reports_first_start_without_issue(
@@ -1462,6 +1471,359 @@ async def test_shutdown_performs_no_config_read(
         assert set(entry.runtime_data.outstanding) == {f"pre:{ref}"}
         assert len(entry.runtime_data.pre_results) == 1
         assert entry.runtime_data.pre_results[0]["status"] == "error"
+
+
+async def test_labeled_section_broken_body_keeps_failure(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """g: a broken script in a labeled section keeps the failure.
+
+    ``script hooks:`` (dict include) and ``script more:`` (dir-list
+    include) sections both register scripts, so their keys count. With
+    invalid bodies the services are missing, but the keys are present:
+    the seeded failures are kept and each post hook records an error.
+    """
+    hass.set_state(CoreState.starting)
+    hass.config.config_dir = str(tmp_path)
+    await hass.async_add_executor_job(
+        _write_files,
+        tmp_path,
+        {
+            "configuration.yaml": (
+                "script: !include scripts.yaml\n"
+                "script hooks: !include hooks.yaml\n"
+                "script more: !include_dir_list extras\n"
+            ),
+            "scripts.yaml": "{}\n",
+            "hooks.yaml": "cleanup:\n  - event: cleanup_run\n",
+            "extras/b.yaml": "other:\n  - event: other_run\n",
+        },
+    )
+    registry = er.async_get(hass)
+    ref = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    ).id
+    other_ref = registry.async_get_or_create(
+        "script", "script", "other", suggested_object_id="other"
+    ).id
+    conf = await async_hass_config_yaml(hass)
+    assert await async_setup_component(hass, "script", conf)
+    await hass.async_block_till_done()
+    assert not hass.services.has_service("script", "cleanup")
+    assert not hass.services.has_service("script", "other")
+    keys = await _async_script_config_keys(hass)
+    assert keys == {"cleanup", "other"}
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"pre:{other_ref}": {
+                "script": "script.other",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{other_ref}": {
+                "script": "script.other",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={
+            CONF_PRE_SCRIPTS: [ref, other_ref],
+            CONF_POST_SCRIPTS: [ref, other_ref],
+        },
+        marker=marker,
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
+    assert set(entry.runtime_data.outstanding) == {
+        f"pre:{ref}",
+        f"post:{ref}",
+        f"pre:{other_ref}",
+        f"post:{other_ref}",
+    }
+    assert len(
+        [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+    ) == 4
+    assert len(entry.runtime_data.post_results) == 2
+    assert all(
+        result["status"] == "error"
+        for result in entry.runtime_data.post_results
+    )
+
+
+async def test_invalid_sibling_package_keeps_failure(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """h: an invalid sibling package keeps the valid hook's failure.
+
+    The unrelated package is not a mapping, so the whole packages section
+    is dropped and the valid packaged hook never loads. That merge error
+    makes the read uncertain — the seeded failures are kept, not pruned.
+    """
+    hass.set_state(CoreState.starting)
+    hass.config.config_dir = str(tmp_path)
+    await hass.async_add_executor_job(
+        _write_files,
+        tmp_path,
+        {
+            "configuration.yaml": (
+                "script: !include scripts.yaml\n"
+                "homeassistant:\n"
+                "  packages: !include_dir_named packages\n"
+            ),
+            "scripts.yaml": "{}\n",
+            "packages/hooks.yaml": (
+                "script:\n"
+                "  cleanup:\n"
+                "    sequence: []\n"
+            ),
+            "packages/unrelated.yaml": "false\n",
+        },
+    )
+    registry = er.async_get(hass)
+    ref = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    ).id
+    conf = await async_hass_config_yaml(hass)
+    assert await async_setup_component(hass, "script", conf)
+    await hass.async_block_till_done()
+    assert not hass.services.has_service("script", "cleanup")
+    assert await _async_script_config_keys(hass) is None
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
+    assert set(entry.runtime_data.outstanding) == {f"pre:{ref}", f"post:{ref}"}
+    assert len(
+        [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+    ) == 2
+    assert len(entry.runtime_data.post_results) == 1
+    assert entry.runtime_data.post_results[0]["status"] == "error"
+
+
+async def test_packaged_empty_body_keeps_failure(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """i: a packaged ``cleanup: {}`` keeps the failure.
+
+    An empty body never registers a service, but the key is present in the
+    raw package — merging must not make it vanish. The seeded failures are
+    kept and the post hook records an error.
+    """
+    hass.set_state(CoreState.starting)
+    hass.config.config_dir = str(tmp_path)
+    await hass.async_add_executor_job(
+        _write_files,
+        tmp_path,
+        {
+            "configuration.yaml": (
+                "script: !include scripts.yaml\n"
+                "homeassistant:\n"
+                "  packages: !include_dir_named packages\n"
+            ),
+            "scripts.yaml": "{}\n",
+            "packages/hooks.yaml": "script:\n  cleanup: {}\n",
+        },
+    )
+    registry = er.async_get(hass)
+    ref = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    ).id
+    conf = await async_hass_config_yaml(hass)
+    assert await async_setup_component(hass, "script", conf)
+    await hass.async_block_till_done()
+    assert not hass.services.has_service("script", "cleanup")
+    assert await _async_script_config_keys(hass) == {"cleanup"}
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
+    assert set(entry.runtime_data.outstanding) == {f"pre:{ref}", f"post:{ref}"}
+    assert len(
+        [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+    ) == 2
+    assert len(entry.runtime_data.post_results) == 1
+    assert entry.runtime_data.post_results[0]["status"] == "error"
+
+
+async def test_genuine_deletion_from_section_and_package_pruned(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    """j: guard — genuine deletion from a section and a package prunes.
+
+    Both keys are removed from a cleanly loading config (labeled section
+    emptied, package section emptied) and scripts reloaded. The raw read
+    proves absence, so both seeded failures are dropped and both hooks
+    are skipped.
+    """
+    hass.set_state(CoreState.starting)
+    hass.config.config_dir = str(tmp_path)
+    valid_body = (
+        "  sequence:\n"
+        "    - variables:\n"
+        "        hook_result:\n"
+        "          ok: true\n"
+        "    - stop: done\n"
+        "      response_variable: hook_result\n"
+    )
+    packaged_body = "".join(
+        f"  {line}\n" if line.strip() else "\n"
+        for line in f"packaged:\n{valid_body}".splitlines()
+    )
+    await hass.async_add_executor_job(
+        _write_files,
+        tmp_path,
+        {
+            "configuration.yaml": (
+                "script: !include scripts.yaml\n"
+                "script hooks: !include hooks.yaml\n"
+                "homeassistant:\n"
+                "  packages: !include_dir_named packages\n"
+            ),
+            "scripts.yaml": "{}\n",
+            "hooks.yaml": f"labeled:\n{valid_body}",
+            "packages/p.yaml": f"script:\n{packaged_body}",
+        },
+    )
+    registry = er.async_get(hass)
+    conf = await async_hass_config_yaml(hass)
+    assert await async_setup_component(hass, "script", conf)
+    await hass.async_block_till_done()
+    assert hass.services.has_service("script", "labeled")
+    assert hass.services.has_service("script", "packaged")
+    labeled_ref = registry.async_get("script.labeled").id
+    packaged_ref = registry.async_get("script.packaged").id
+    await hass.async_add_executor_job(
+        _write_files,
+        tmp_path,
+        {
+            "configuration.yaml": (
+                "script: !include scripts.yaml\n"
+                "script hooks: !include hooks.yaml\n"
+                "homeassistant:\n"
+                "  packages: !include_dir_named packages\n"
+            ),
+            "scripts.yaml": "{}\n",
+            "hooks.yaml": "{}\n",
+            "packages/p.yaml": "{}\n",
+        },
+    )
+    await hass.services.async_call("script", "reload", {}, blocking=True)
+    await hass.async_block_till_done()
+    assert not hass.services.has_service("script", "labeled")
+    assert not hass.services.has_service("script", "packaged")
+    assert await _async_script_config_keys(hass) == set()
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{labeled_ref}": {
+                "script": "script.labeled",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{labeled_ref}": {
+                "script": "script.labeled",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"pre:{packaged_ref}": {
+                "script": "script.packaged",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{packaged_ref}": {
+                "script": "script.packaged",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={
+            CONF_PRE_SCRIPTS: [labeled_ref, packaged_ref],
+            CONF_POST_SCRIPTS: [labeled_ref, packaged_ref],
+        },
+        marker=marker,
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.outstanding == {}
+    assert entry.runtime_data.post_results == []
+    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
 
 
 async def test_deleted_script_registry_removed_pruned_and_skipped(
