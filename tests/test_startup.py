@@ -645,6 +645,12 @@ async def test_prunes_failures_for_removed_hooks(
     )
     # probe_fail is no longer configured: everything must be pruned.
     entry = await _setup_entry(hass, marker=marker)
+    await hass.async_block_till_done()
+    # The prune happens in the startup background task: await it directly.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
     assert entry.runtime_data.outstanding == {}
     assert ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}")) is None
     # And a configured hook keeps its failure.
@@ -669,6 +675,12 @@ async def test_prunes_failures_for_removed_hooks(
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    # The re-raise happens in the startup background task, which
+    # block_till_done alone does not wait out: await it directly.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
     await hass.async_block_till_done()
     assert set(entry.runtime_data.outstanding) == {f"pre:{registry_id}"}
     assert (
@@ -702,7 +714,12 @@ async def test_renamed_successful_post_clears_stable_issue(
     )
     await hass.async_block_till_done()
     # The seeded failure was re-raised under the stable id, then the
-    # succeeding run cleared it again.
+    # succeeding run cleared it again. Both happen in the startup
+    # background task: await it directly.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
     assert set(entry.runtime_data.outstanding) == set()
     from custom_components.restart_hooks import _async_shutdown_job
 
@@ -731,6 +748,12 @@ async def test_renamed_successful_post_clears_stable_issue(
         "script.probe_post", new_entity_id="script.probe_renamed"
     )
     await hass.async_block_till_done()
+    # The startup post must have run (and cleared the seeded failure)
+    # before the simulated restart below: await the background task.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
     # A fresh HA session: clear the entry session record and the
     # hass-level lifecycle owner (the shutdown flag must not leak
     # across the simulated restart).
@@ -739,6 +762,12 @@ async def test_renamed_successful_post_clears_stable_issue(
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    # The post dispatch runs in the startup background task, which
+    # block_till_done alone does not wait out: await it directly.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
     await hass.async_block_till_done()
     assert entry.runtime_data.post_results == [
         {"script": "script.probe_renamed", "status": "ok"}
