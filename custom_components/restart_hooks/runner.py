@@ -150,7 +150,10 @@ def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
     returns None so callers keep, never prune. A non-dict list item fails
     HA's own script validation for the whole domain, so a key set that
     skipped it would be incomplete. Only verified valid-empty shapes
-    (null sections, empty mappings and lists) contribute no keys.
+    (null sections, empty mappings and lists) contribute no keys. Bodies
+    must be mappings too: a null, scalar, list or boolean body fails HA's
+    own validation, so it also returns None — in dict sections and in
+    list items alike.
     """
     from homeassistant.config import extract_domain_configs
 
@@ -160,13 +163,19 @@ def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
         if value is None:
             continue
         if isinstance(value, dict):
-            keys.update(str(item) for item in value)
+            for sub_key, sub_value in value.items():
+                if not isinstance(sub_value, dict):
+                    return None
+                keys.add(str(sub_key))
             continue
         if isinstance(value, list):
             for item in value:
                 if not isinstance(item, dict):
                     return None
-                keys.update(str(sub) for sub in item)
+                for sub_key, sub_value in item.items():
+                    if not isinstance(sub_value, dict):
+                        return None
+                    keys.add(str(sub_key))
             continue
         return None
     return keys
@@ -180,9 +189,12 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
     the config cannot be read (missing file, parse error, loader failure),
     when any package fails to load or merge, when a present
     ``homeassistant:``, ``packages:``, package-body or ``script`` section
-    is not a mapping (only a missing key means "none"), or for any other
-    structural surprise — callers must treat the script as transient then,
-    never deleted. Reads with HA's own YAML loader (executor offload, ``!include``
+    is not a mapping (only a missing key means "none"), when a script body
+    is not a mapping, when the config names scripts but the ``script``
+    domain is not set up in this session (validation failed), or for any
+    other structural surprise — callers must treat the script as transient
+    then, never deleted. An empty clean read still prunes: with no script
+    content configured there is nothing to set up. Reads with HA's own YAML loader (executor offload, ``!include``
     support), enumerates sections with HA's own ``config_per_platform``
     helper (so labeled ``script <label>`` sections count), and gathers keys
     from the main config and every raw package BEFORE merging (merging can
@@ -237,6 +249,14 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
         if package_keys is None:
             return None
         keys |= package_keys
+    if keys and "script" not in hass.config.components:
+        # G1: the config names scripts but the domain is not up. Validation
+        # failed (or setup never finished), so nothing here proves a
+        # deletion. An empty clean read still prunes: with no script content
+        # configured there is nothing to set up, so an absent domain is
+        # expected rather than a failure.
+        LOG.debug("Restart Hooks: script domain is not set up")
+        return None
     flagged: list[tuple[str, str | None, str]] = []
 
     def _flag_package_error(

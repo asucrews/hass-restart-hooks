@@ -1193,10 +1193,11 @@ async def test_invalid_script_body_keeps_failure_at_cold_start(
 ) -> None:
     """a: an invalid script body at cold start keeps failures and errors.
 
-    The key is present in the raw config but its body is invalid, so the
-    script integration drops it (restored placeholder, no service). That is
-    not a deletion: the seeded failures are kept and re-raised, and the
-    post hook is recorded as an error, not skipped silently.
+    The key is present in the raw config but its body is a list, not a
+    mapping, so the read is uncertain (None) and the script has no
+    service. That is not a deletion: the seeded failures are kept and
+    re-raised, and the post hook is recorded as an error, not skipped
+    silently.
     """
     hass.set_state(CoreState.starting)
     registry = er.async_get(hass)
@@ -1214,7 +1215,7 @@ async def test_invalid_script_body_keeps_failure_at_cold_start(
         await hass.async_block_till_done()
         assert not hass.services.has_service("script", "cleanup")
         keys = await _async_script_config_keys(hass)
-        assert keys == {"cleanup"}
+        assert keys is None
         marker = _clean_marker(
             outstanding={
                 f"pre:{ref}": {
@@ -1321,11 +1322,10 @@ async def test_renamed_collision_with_invalid_body_keeps_failure(
 ) -> None:
     """c: rename-then-replace where the replacement body is invalid.
 
-    The old key is absent from a cleanly loaded config, so the old hook is
-    still deleted and pruned. The replacement key is present but its body
-    was broken by a later edit, so its service is missing without proof of
-    deletion: the new hook's seeded failure is kept and its post run
-    records an error.
+    The replacement key is present but its body is a list, not a mapping,
+    so the whole read is uncertain (None) — even the old hook's absence
+    proves nothing while the config is broken. Both hooks' seeded failures
+    are kept and re-raised, and both post runs record errors.
     """
     old_files = {
         "configuration.yaml": "script: !include scripts.yaml\n",
@@ -1378,8 +1378,8 @@ async def test_renamed_collision_with_invalid_body_keeps_failure(
         assert not hass.services.has_service("script", "old_cleanup")
         assert not hass.services.has_service("script", "shutdown_cleanup")
         keys = await _async_script_config_keys(hass)
-        assert keys == {"shutdown_cleanup"}
-        assert classify_hook_ref(hass, old_ref, keys) == "deleted"
+        assert keys is None
+        assert classify_hook_ref(hass, old_ref, keys) == "ok"
         assert classify_hook_ref(hass, new_ref, keys) == "ok"
         marker = _clean_marker(
             outstanding={
@@ -1419,14 +1419,18 @@ async def test_renamed_collision_with_invalid_body_keeps_failure(
         )
         await _await_startup_task(hass, entry)
         assert set(entry.runtime_data.outstanding) == {
+            f"pre:{old_ref}",
+            f"post:{old_ref}",
             f"pre:{new_ref}",
             f"post:{new_ref}",
         }
-        assert len(entry.runtime_data.post_results) == 1
-        assert entry.runtime_data.post_results[0]["status"] == "error"
+        assert len(entry.runtime_data.post_results) == 2
+        assert {item["status"] for item in entry.runtime_data.post_results} == {
+            "error"
+        }
         assert len(
             [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
-        ) == 2
+        ) == 4
 
 
 async def test_unreadable_config_keeps_failure(
@@ -1534,9 +1538,10 @@ async def test_labeled_section_broken_body_keeps_failure(
     """g: a broken script in a labeled section keeps the failure.
 
     ``script hooks:`` (dict include) and ``script more:`` (dir-list
-    include) sections both register scripts, so their keys count. With
-    invalid bodies the services are missing, but the keys are present:
-    the seeded failures are kept and each post hook records an error.
+    include) sections name scripts, but their bodies are lists, not
+    mappings, so the read is uncertain (None) and the services are
+    missing. The seeded failures are kept and each post hook records an
+    error.
     """
     hass.set_state(CoreState.starting)
     hass.config.config_dir = str(tmp_path)
@@ -1567,7 +1572,7 @@ async def test_labeled_section_broken_body_keeps_failure(
     assert not hass.services.has_service("script", "cleanup")
     assert not hass.services.has_service("script", "other")
     keys = await _async_script_config_keys(hass)
-    assert keys == {"cleanup", "other"}
+    assert keys is None
     marker = _clean_marker(
         outstanding={
             f"pre:{ref}": {
@@ -2210,20 +2215,181 @@ async def test_merge_list_item_shapes_keep_failures(
         ) == 2
 
 
-async def test_all_dict_list_still_prunes(hass: HomeAssistant) -> None:
-    """guard: an all-dict list still prunes a genuine deletion.
+async def test_mixed_dict_list_null_body_keeps_failures(
+    hass: HomeAssistant,
+) -> None:
+    """q: Codex's repro — a null body in a mixed list keeps everything.
 
-    A section that is a list of plain script-key mappings is fully
-    readable, so the read stays clean and an absent key still proves
-    deletion.
+    ``script: [{other: {...}}, {unfinished: null}]`` fails HA's validation
+    for the whole domain, so no service exists. The null body makes the
+    read uncertain (None): both seeded failures are kept and re-raised,
+    and the post hook records an error instead of pruning.
+    """
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    files = {
+        "configuration.yaml": (
+            "script:\n"
+            "  - other:\n"
+            "      sequence: []\n"
+            "  - unfinished:\n"
+        ),
+    }
+    with patch_yaml_files(files):
+        assert await _async_script_config_keys(hass) is None
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await _await_startup_task(hass, entry)
+        assert set(entry.runtime_data.outstanding) == {
+            f"pre:{ref}",
+            f"post:{ref}",
+        }
+        assert len(entry.runtime_data.post_results) == 1
+        assert entry.runtime_data.post_results[0]["status"] == "error"
+        assert len(
+            [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        ) == 2
+
+
+@pytest.mark.parametrize("body", ["null", "42", "text", "[]", "true"])
+async def test_dict_section_body_shapes_keep_failures(
+    hass: HomeAssistant, body: str
+) -> None:
+    """r: any non-mapping body in a dict section (null, number, string,
+    list, boolean) makes the read uncertain, so the seeded failures are
+    kept and re-raised instead of pruned.
     """
     registry = er.async_get(hass)
     created = registry.async_get_or_create(
         "script", "script", "gone", suggested_object_id="gone"
     )
     ref = created.id
-    files = {"configuration.yaml": "script:\n  - ok_hook:\n      sequence: []\n"}
+    files = {"configuration.yaml": f"script:\n  cleanup: {body}\n"}
     with patch_yaml_files(files):
+        assert await _async_script_config_keys(hass) is None
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await _await_startup_task(hass, entry)
+        assert set(entry.runtime_data.outstanding) == {
+            f"pre:{ref}",
+            f"post:{ref}",
+        }
+        assert len(entry.runtime_data.post_results) == 1
+        assert entry.runtime_data.post_results[0]["status"] == "error"
+        assert len(
+            [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        ) == 2
+
+
+async def test_dead_domain_returns_no_keys(hass: HomeAssistant) -> None:
+    """s: with the script domain failed or not loaded there is no key set.
+
+    The config names a script but the domain was never set up, so the
+    classifier gets None: pruning does not happen and the hook is not
+    classified as deleted.
+    """
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    files = {
+        "configuration.yaml": "script:\n  other:\n    sequence: []\n",
+    }
+    with patch_yaml_files(files):
+        assert "script" not in hass.config.components
+        assert await _async_script_config_keys(hass) is None
+        outstanding = {
+            f"pre:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+        assert prune_outstanding(
+            hass, outstanding, [ref], [], await _async_script_config_keys(hass)
+        ) == outstanding
+        assert classify_hook_ref(hass, ref, None) == "ok"
+
+
+async def test_healthy_domain_genuine_deletion_prunes(
+    hass: HomeAssistant,
+) -> None:
+    """guard: a healthy domain with a genuine deletion still prunes.
+
+    The script domain sets up successfully and the raw config loads
+    cleanly without the hook's key — positive proof the script is gone —
+    so the seeded failures are dropped, no issue is raised and the hook
+    is skipped. (Evolved from the round-11 all-dict-list guard: the
+    domain setup is what makes this the healthy case G1 allows through.)
+    """
+    files = {
+        "configuration.yaml": (
+            "script:\n"
+            "  - ok_hook:\n"
+            "      sequence:\n"
+            "        - variables:\n"
+            "            hook_result:\n"
+            "              ok: true\n"
+            "        - stop: done\n"
+            "          response_variable: hook_result\n"
+        ),
+    }
+    with patch_yaml_files(files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
+        await hass.async_block_till_done()
+        assert "script" in hass.config.components
+        assert hass.services.has_service("script", "ok_hook")
+        registry = er.async_get(hass)
+        created = registry.async_get_or_create(
+            "script", "script", "gone", suggested_object_id="gone"
+        )
+        ref = created.id
         assert await _async_script_config_keys(hass) == {"ok_hook"}
         marker = _clean_marker(
             outstanding={
