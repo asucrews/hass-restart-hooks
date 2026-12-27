@@ -119,7 +119,9 @@ Status: in development, not yet released. See
   warning until it is fixed, deleted, or removed from the hook list. The Store also persists
   after each completed post hook. Post-hook failures raise their issue as
   soon as that hook ends. Plus one persistent issue after an unclean shutdown,
-  which you dismiss.
+  which you dismiss. The deletion proof re-runs Home Assistant's own package
+  merge on the event loop to detect invalid packages; that merge can load
+  integrations and their requirements, just as it does at every startup.
 
 ## Entities
 

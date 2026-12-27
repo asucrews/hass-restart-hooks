@@ -134,27 +134,42 @@ async def async_run_hooks(
     return results
 
 
-def _script_section_keys(conf: dict[str, Any]) -> set[str]:
+def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
     """Raw script keys in one config mapping (main config or one package).
 
     Uses HA's own section discovery (``extract_domain_configs``), so the
     ``script`` section and every labeled ``script <label>`` section count —
     HA's script validator reads all of them via ``config_per_platform``. A
     key counts as present whatever its value is: empty, falsy or invalid
-    bodies included. Only absence proves deletion. Never raises on odd
-    shapes: non-dict items cannot name a script and are ignored.
+    bodies included. Only absence proves deletion. A null section (e.g. an
+    empty ``!include`` file) is valid and contributes no keys — HA's own
+    package merge coerces it to empty the same way, as its loader does for
+    every falsy top-level value before we ever see it. Any other present
+    but invalid section (a scalar, a number, ...) makes the whole read
+    uncertain: returns None so callers keep, never prune. Scalar list items
+    cannot name a script and are ignored — HA reports those per item without
+    invalidating the section.
     """
-    from homeassistant.config import config_per_platform
+    from homeassistant.config import extract_domain_configs
 
     keys: set[str] = set()
-    for _platform, item in config_per_platform(conf, "script"):
-        stack = [item]
-        while stack:
-            current = stack.pop()
-            if isinstance(current, dict):
-                keys.update(str(key) for key in current)
-            elif isinstance(current, list):
-                stack.extend(current)
+    for key in extract_domain_configs(conf, "script"):
+        value = conf[key]
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            keys.update(str(item) for item in value)
+            continue
+        if isinstance(value, list):
+            stack = list(value)
+            while stack:
+                current = stack.pop()
+                if isinstance(current, dict):
+                    keys.update(str(item) for item in current)
+                elif isinstance(current, list):
+                    stack.extend(current)
+            continue
+        return None
     return keys
 
 
@@ -164,9 +179,11 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
     Positive proof for deletion (D16): only a cleanly loaded config whose
     script sections lack the key proves a script is gone. Returns None when
     the config cannot be read (missing file, parse error, loader failure),
-    when any package fails to load or merge, or for any other structural
-    surprise — callers must treat the script as transient then, never
-    deleted. Reads with HA's own YAML loader (executor offload, ``!include``
+    when any package fails to load or merge, when a present
+    ``homeassistant:``, ``packages:``, package-body or ``script`` section
+    is not a mapping (only a missing key means "none"), or for any other
+    structural surprise — callers must treat the script as transient then,
+    never deleted. Reads with HA's own YAML loader (executor offload, ``!include``
     support), enumerates sections with HA's own ``config_per_platform``
     helper (so labeled ``script <label>`` sections count), and gathers keys
     from the main config and every raw package BEFORE merging (merging can
@@ -197,18 +214,30 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
     if not isinstance(raw, dict):
         return None
     keys = _script_section_keys(raw)
-    try:
-        core = raw.get(HOMEASSISTANT_DOMAIN, {}) or {}
-        packages = core.get(CONF_PACKAGES, {}) or {}
-    except AttributeError:
+    if keys is None:
+        LOG.debug("Restart Hooks: script section is not a mapping")
+        return None
+    # Only a MISSING key means "none": any present value that is not a
+    # mapping (null, false, [], a scalar) is invalid, and HA logs a package
+    # error and continues — so the picture is uncertain, never a clean prune.
+    core = raw.get(HOMEASSISTANT_DOMAIN, {})
+    if not isinstance(core, dict):
         LOG.debug("Restart Hooks: homeassistant section is not a mapping")
         return None
+    packages = core.get(CONF_PACKAGES, {})
     if not isinstance(packages, dict):
         LOG.debug("Restart Hooks: packages section is not a mapping")
         return None
     for package in packages.values():
-        if isinstance(package, dict):
-            keys |= _script_section_keys(package)
+        if not isinstance(package, dict):
+            # HA's own merge flags or rejects a non-dict package body, so
+            # this is uncertain either way — never a clean key set.
+            LOG.debug("Restart Hooks: package body is not a mapping")
+            return None
+        package_keys = _script_section_keys(package)
+        if package_keys is None:
+            return None
+        keys |= package_keys
     flagged: list[tuple[str, str | None, str]] = []
 
     def _flag_package_error(

@@ -1881,6 +1881,213 @@ async def test_genuine_deletion_from_section_and_package_pruned(
     assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
 
 
+@pytest.mark.parametrize("packages_value", ["null", "false", "[]"])
+async def test_invalid_packages_shape_keeps_failures(
+    hass: HomeAssistant, packages_value: str
+) -> None:
+    """k: a present-but-invalid packages value means uncertain, keep all.
+
+    ``packages:`` set to null, false or [] is invalid — HA logs "Invalid
+    package configuration" and continues — so no key set can prove a
+    deletion. The seeded failures are kept and re-raised, and the post
+    hook records an error instead of being skipped.
+    """
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    files = {
+        "configuration.yaml": f"homeassistant:\n  packages: {packages_value}\n",
+    }
+    with patch_yaml_files(files):
+        assert await _async_script_config_keys(hass) is None
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await _await_startup_task(hass, entry)
+        assert set(entry.runtime_data.outstanding) == {
+            f"pre:{ref}",
+            f"post:{ref}",
+        }
+        assert len(entry.runtime_data.post_results) == 1
+        assert entry.runtime_data.post_results[0]["status"] == "error"
+        assert len(
+            [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        ) == 2
+
+
+@pytest.mark.parametrize(
+    "config_body",
+    [
+        "homeassistant:\n  packages: {}\n",
+        "script: {}\n",
+    ],
+)
+async def test_valid_empty_packages_still_prunes(
+    hass: HomeAssistant, config_body: str
+) -> None:
+    """l: guard — valid empty packages (or none) still allow a prune.
+
+    ``packages: {}`` and a config with no ``packages`` key both mean "no
+    packages", so the read stays clean and a genuinely absent key still
+    proves deletion: seeded failures are dropped, no issue, hook skipped.
+    """
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "gone", suggested_object_id="gone"
+    )
+    ref = created.id
+    files = {"configuration.yaml": config_body}
+    with patch_yaml_files(files):
+        assert await _async_script_config_keys(hass) == set()
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await _await_startup_task(hass, entry)
+        assert entry.runtime_data.outstanding == {}
+        assert entry.runtime_data.post_results == []
+        assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
+@pytest.mark.parametrize("script_value", ["bogus", "42"])
+async def test_invalid_script_section_keeps_failures(
+    hass: HomeAssistant, script_value: str
+) -> None:
+    """m: a present-but-invalid script section means uncertain, keep all.
+
+    A ``script:`` section that is not a mapping, list or null (a scalar,
+    a number, ...) is invalid, so no key set can prove a deletion. The
+    seeded failures are kept and re-raised, and the post hook records an
+    error instead of being skipped. (Falsy top-level values never reach
+    the classifier: HA's own loader coerces them to {} first.)
+    """
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    files = {"configuration.yaml": f"script: {script_value}\n"}
+    with patch_yaml_files(files):
+        assert await _async_script_config_keys(hass) is None
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await _await_startup_task(hass, entry)
+        assert set(entry.runtime_data.outstanding) == {
+            f"pre:{ref}",
+            f"post:{ref}",
+        }
+        assert len(entry.runtime_data.post_results) == 1
+        assert entry.runtime_data.post_results[0]["status"] == "error"
+        assert len(
+            [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        ) == 2
+
+
+async def test_null_script_section_still_prunes(
+    hass: HomeAssistant,
+) -> None:
+    """n: guard — a null script section is valid-empty and still prunes.
+
+    ``script:`` with nothing under it (e.g. an empty ``!include`` file)
+    loads as None, which HA's own merge coerces to empty. It contributes
+    no keys but keeps the read clean, so a genuinely absent key still
+    proves deletion.
+    """
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "gone", suggested_object_id="gone"
+    )
+    ref = created.id
+    files = {"configuration.yaml": "script:\n"}
+    with patch_yaml_files(files):
+        assert await _async_script_config_keys(hass) == set()
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await _await_startup_task(hass, entry)
+        assert entry.runtime_data.outstanding == {}
+        assert entry.runtime_data.post_results == []
+        assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
 async def test_deleted_script_registry_removed_pruned_and_skipped(
     hass: HomeAssistant,
 ) -> None:
