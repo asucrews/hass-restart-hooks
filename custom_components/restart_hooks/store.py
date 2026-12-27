@@ -16,6 +16,23 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import STORAGE_KEY, STORAGE_VERSION
+from .runner import (
+    STATUS_ALREADY_RUNNING,
+    STATUS_ERROR,
+    STATUS_NO_CONFIRMATION,
+    STATUS_TIMEOUT,
+)
+
+# Hook results that count as failures when seeding the outstanding map from
+# a v1 marker (which stored results but no map).
+_FAILED_MIGRATION_STATUSES = frozenset(
+    {
+        STATUS_ERROR,
+        STATUS_TIMEOUT,
+        STATUS_NO_CONFIRMATION,
+        STATUS_ALREADY_RUNNING,
+    }
+)
 
 
 @dataclass
@@ -49,14 +66,34 @@ class RestartHooksStore(Store[dict[str, Any]]):
         old_minor_version: int,  # noqa: ARG002 - signature required by Store
         old_data: dict[str, Any],
     ) -> dict[str, Any]:
-        """Migrate a v1 marker to v2: default the fields v1 never wrote."""
+        """Migrate a v1 marker to v2: default the fields v1 never wrote.
+
+        v1 stored failing pre results without an outstanding map, so those
+        failures are seeded into one here instead of being lost: the next
+        startup re-raises whatever is still open (and prunes what is gone).
+        """
         data = dict(old_data)
         data.setdefault("at", None)
         data.setdefault("version", None)
         data.setdefault("boot_timestamp", None)
         data.setdefault("pre_results", [])
         data.setdefault("post_results", [])
-        data.setdefault("outstanding", {})
+        if "outstanding" not in data:
+            seeded: dict[str, dict[str, Any]] = {}
+            for result in data.get("pre_results") or []:
+                if not isinstance(result, dict):
+                    continue
+                script = str(result.get("script", ""))
+                if result.get("status") in _FAILED_MIGRATION_STATUSES and script:
+                    seeded[f"pre:{script}"] = {
+                        "script": script,
+                        "status": str(result.get("status")),
+                        "error": str(result.get("error", "unknown error")),
+                        "at": str(
+                            result.get("at", data.get("at") or "unknown")
+                        ),
+                    }
+            data["outstanding"] = seeded
         return data
 
     async def async_load(self) -> ShutdownMarker | None:  # type: ignore[override]

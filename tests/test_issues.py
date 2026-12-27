@@ -15,6 +15,7 @@ from custom_components.restart_hooks.issues import (
     raise_outstanding_issues,
     raise_unclean_issue,
     reconcile_outstanding,
+    sweep_stale_hook_issues,
 )
 
 
@@ -213,3 +214,42 @@ async def test_unclean_issue_is_persistent(hass: HomeAssistant) -> None:
     assert issue is not None
     assert issue.severity is ir.IssueSeverity.WARNING
     assert issue.is_persistent
+
+
+async def test_sweep_keeps_just_raised_entity_id_issue(
+    hass: HomeAssistant,
+) -> None:
+    """The sweep uses the raise path's ids (note): no self-deletion.
+
+    An outstanding failure keyed by an unmigrated dotted ref raises under
+    the entity-id scheme; the sweep must keep that just-raised issue while
+    still removing a genuinely stale one.
+    """
+    outstanding = {
+        "pre:script.ghost2": {
+            "script": "script.ghost2",
+            "status": "timeout",
+            "error": "timeout",
+            "at": "2026-01-01T00:00:00+00:00",
+        },
+    }
+    raise_outstanding_issues(hass, outstanding)
+    await hass.async_block_till_done()
+    assert _get(hass, "pre_ghost2") is not None
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        "pre_stale",
+        is_fixable=False,
+        is_persistent=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="pre_hook_failed",
+        translation_placeholders={
+            "script": "script.stale",
+            "error": "timeout",
+            "when": "then",
+        },
+    )
+    sweep_stale_hook_issues(hass, outstanding)
+    assert _get(hass, "pre_ghost2") is not None
+    assert _get(hass, "pre_stale") is None

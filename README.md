@@ -32,7 +32,9 @@ Status: in development, not yet released. See
   overruns its timeout is cancelled, recorded, and the next hook still runs.
   A timed-out or cut hook's script gets `script.turn_off` afterwards (blocking,
   short bounded wait) so queued and still-running runs are cleared and cannot
-  act later; any script mode is allowed. A hook whose script is already running
+  act later; any script mode is allowed. That turn-off stops every run of the
+  script, including runs you started by hand, so use dedicated hook scripts
+  and never share one with manual use or other automations. A hook whose script is already running
   when its turn comes (single-mode script started elsewhere) is recorded as
   `already_running` and raises a Repairs issue; it does not wait. Keep hook
   scripts short and give them `max_runs` or parallel mode if anything else may
@@ -98,7 +100,9 @@ Status: in development, not yet released. See
   that interrupts the startup sequence reschedules only the unfinished work:
   hooks that already completed this session are not re-run. A post hook
   interrupted by the shutdown or an unload is recorded as `no_confirmation`.
-  Reloading the integration does not re-run the startup sequence: the last
+  A post hook interrupted by a reload is not retried in that session either:
+  it keeps its warning and runs again at the next restart. Reloading the
+  integration does not re-run the startup sequence: the last
   reason stands.
 - **Repairs issues**: one warning issue per failed hook, cleared only when
   that hook next succeeds. Issue ids use the stable entity registry id, so
@@ -107,7 +111,9 @@ Status: in development, not yet released. See
   Home Assistant storage, not just in the issue registry (integration issues
   do not survive a restart), so every startup re-raises whatever is still
   open. Failures for hooks that are no longer configured, or whose script no
-  longer exists, are dropped instead of re-raised. The Store also persists
+  longer exists — deleted scripts and disabled ones alike — are dropped
+  instead of re-raised, and such hooks are skipped in both dispatches (logged,
+  never run). The Store also persists
   after each completed post hook. Post-hook failures raise their issue as
   soon as that hook ends. Plus one persistent issue after an unclean shutdown,
   which you dismiss.

@@ -48,3 +48,15 @@ First release.
   hooks; the Store persists after each completed post hook and an interrupted
   post hook records `no_confirmation`; storage v1 markers migrate to v2;
   the options form shows entity ids while storing registry ids.
+- Review round 3: one turn-off per timed-out hook (a budget cut during
+  cleanup no longer issues a second one, the timeout result stands, and the
+  whole job returns by the 15 s cap even when turn-off is slow); deleted
+  scripts are recognised by their restored placeholder entry and skipped in
+  both dispatches, disabled scripts count as removed (D18), and a bare
+  registry id that resolves to nothing is pruned too; a reload during the
+  shutdown keeps the pending FINAL_WRITE write so the clean marker with the
+  pre results is still written exactly once; removal cancels and drains
+  pending progress saves and flags the data, so no delayed save recreates a
+  deleted marker; v1 migration seeds outstanding failures from legacy failing
+  pre results; the issue sweep uses the same ids as the raise path, so a
+  just-raised issue is never swept.
