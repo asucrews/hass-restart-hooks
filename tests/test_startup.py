@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.components.hassio.exceptions import HassioNotReadyError
+from homeassistant.components.script.config import async_validate_config_item
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import (
     EVENT_HOMEASSISTANT_STARTED,
@@ -32,6 +33,7 @@ from custom_components.restart_hooks.const import (
     PHASE_CLEAN,
     PHASE_RUNNING,
 )
+from custom_components.restart_hooks.runner import classify_hook_ref
 from custom_components.restart_hooks.startup import _async_boot_timestamp_ready
 from custom_components.restart_hooks.store import RestartHooksStore, ShutdownMarker
 
@@ -995,6 +997,109 @@ async def test_deleted_script_with_registry_entry_pruned_and_skipped(
     assert entry.runtime_data.outstanding == {}
     assert entry.runtime_data.post_results == []
     assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
+async def test_renamed_then_replaced_script_pruned_as_deleted(
+    hass: HomeAssistant,
+) -> None:
+    """P2: a rename whose key is then replaced is a deletion, not a gap.
+
+    script.old_cleanup is renamed to script.shutdown_cleanup, then the YAML
+    key is replaced by shutdown_cleanup and scripts reloaded. The old entry
+    keeps the entity id as a restored placeholder while the replacement
+    owns the script.shutdown_cleanup service (as script.shutdown_cleanup_2).
+    The old hook's unique_id (old_cleanup) has no service, so it must
+    classify as deleted: seeded failures are pruned, issues dropped, the
+    hook is skipped, and the replacement never runs in its place.
+    """
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "old_cleanup": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    ref = registry.async_get("script.old_cleanup").id
+    registry.async_update_entity(
+        "script.old_cleanup", new_entity_id="script.shutdown_cleanup"
+    )
+    await hass.async_block_till_done()
+    replaced: list[dict[str, Any]] = []
+
+    @callback
+    def _replacement_ran(event: Event) -> None:
+        replaced.append(dict(event.data))
+
+    hass.bus.async_listen("replacement_ran", _replacement_ran)
+    validated = await async_validate_config_item(
+        hass,
+        "shutdown_cleanup",
+        {
+            "sequence": [
+                {"event": "replacement_ran"},
+                {"variables": {"hook_result": {"ok": True}}},
+                {"stop": "done", "response_variable": "hook_result"},
+            ]
+        },
+    )
+    assert validated is not None
+    with patch.object(
+        EntityComponent,
+        "async_prepare_reload",
+        return_value={"script": {"shutdown_cleanup": validated}},
+    ):
+        await hass.services.async_call("script", "reload", {}, blocking=True)
+    await hass.async_block_till_done()
+    # Collision shape: the old entry keeps the name as a restored
+    # placeholder; the replacement owns the service under a suffixed name.
+    old_entry = registry.async_get("script.shutdown_cleanup")
+    assert old_entry is not None and old_entry.id == ref
+    assert old_entry.unique_id == "old_cleanup"
+    new_entry = registry.async_get("script.shutdown_cleanup_2")
+    assert new_entry is not None
+    assert new_entry.unique_id == "shutdown_cleanup"
+    assert not hass.services.has_service("script", "old_cleanup")
+    assert hass.services.has_service("script", "shutdown_cleanup")
+    stub = hass.states.get("script.shutdown_cleanup")
+    assert stub is not None
+    assert stub.state == "unavailable"
+    assert stub.attributes.get("restored")
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.old_cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.old_cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_block_till_done()
+    assert classify_hook_ref(hass, ref) == "deleted"
+    assert entry.runtime_data.outstanding == {}
+    assert entry.runtime_data.post_results == []
+    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+    assert replaced == []
 
 
 async def test_deleted_script_registry_removed_pruned_and_skipped(

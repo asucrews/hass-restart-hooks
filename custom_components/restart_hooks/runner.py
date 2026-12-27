@@ -169,14 +169,20 @@ def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
     """Classify a configured hook ref: ``"ok"``, ``"deleted"`` or ``"disabled"``.
 
     Deletion and disablement are decided by the entity registry: entry gone
-    means deleted (D16), ``disabled_by`` set means disabled (D18). A missing
-    service or state with a live, enabled registry entry is otherwise
-    transient — a rename or load gap (R4) — and the hook stays ``"ok"`` so
-    the failure is kept, not pruned. The one exception is the YAML-deletion
-    placeholder: a restored ``unavailable`` state with no service means the
-    script is gone for good (F2), since a transient gap never leaves a
-    restored state behind. Dispatching a transient hook records an error and
-    keeps the failure; only a later success clears it.
+    means deleted (D16), ``disabled_by`` set means disabled (D18). The
+    service check uses :func:`_resolve_hook` — the same resolution dispatch
+    uses — so the two cannot disagree: the service name is the entry's
+    ``unique_id`` (the script key) whenever present, falling back to the
+    entity object id only when there is no ``unique_id``. A missing service
+    with a live, enabled registry entry is otherwise transient — a rename or
+    load gap (R4) — and the hook stays ``"ok"`` so the failure is kept, not
+    pruned. The exception is the restored placeholder: a restored
+    ``unavailable`` state with no service for that ``unique_id`` means the
+    script is gone for good — a YAML deletion (F2), or a rename whose key
+    was then replaced by another script that now owns the entity name (P2).
+    A transient gap never leaves a restored state behind, so it still keeps
+    the failure. Dispatching a transient hook records an error and keeps the
+    failure; only a later success clears it.
     """
     registry = er.async_get(hass)
     entity_id = er.async_resolve_entity_id(registry, ref)
@@ -189,20 +195,20 @@ def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
         return "deleted"
     if entry.disabled:
         return "disabled"
-    service = entry.unique_id or entry.entity_id.partition(".")[2]
-    object_id = entry.entity_id.partition(".")[2]
-    if hass.services.has_service("script", service) or (
-        object_id and hass.services.has_service("script", object_id)
-    ):
+    try:
+        domain, service, _ = _resolve_hook(hass, ref)
+    except (ValueError, AttributeError):
+        return "deleted"
+    if service and hass.services.has_service(domain, service):
         return "ok"
-    state = hass.states.get(entity_id) if entity_id is not None else None
+    state = hass.states.get(entry.entity_id)
     if (
         state is not None
         and state.state == "unavailable"
         and bool(state.attributes.get("restored"))
     ):
-        # YAML-deleted script: the registry keeps a restored placeholder
-        # entry but the entity and its service are gone for good.
+        # The script is gone for good: a restored placeholder with no
+        # service for this unique_id is never re-registered (F2, P2).
         return "deleted"
     return "ok"
 
