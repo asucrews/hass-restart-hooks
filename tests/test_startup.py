@@ -187,6 +187,21 @@ def _write_files(base: Path, files: dict[str, str]) -> None:
         path.write_text(body)
 
 
+async def _await_startup_task(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Wait for the entry's startup background task, if any.
+
+    block_till_done does not wait the task out once it suspends (e.g. on
+    the executor config read), so tests asserting on startup-task effects
+    (prune, re-raise, post dispatch) must await it directly. No-op when the
+    task already finished or was never scheduled.
+    """
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
+
+
 async def test_first_install_reports_first_start_without_issue(
     hass: HomeAssistant,
 ) -> None:
@@ -237,6 +252,7 @@ async def test_started_event_and_post_hook_variables(
     entry = await _setup_entry(
         hass, options={CONF_POST_SCRIPTS: ["script.probe_post"]}
     )
+    await _await_startup_task(hass, entry)
     assert entry.runtime_data.post_results == [
         {"script": "script.probe_post", "status": "ok"}
     ]
@@ -280,6 +296,7 @@ async def test_pre_results_carried_and_failure_raises_issue(
         options={CONF_PRE_SCRIPTS: ["script.probe_fail"]},
         marker=marker,
     )
+    await _await_startup_task(hass, entry)
     assert entry.runtime_data.pre_results == marker.pre_results
     issue = ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}"))
     assert issue is not None
@@ -295,7 +312,8 @@ async def test_unclean_shutdown_raises_info_issue(hass: HomeAssistant) -> None:
         version=HA_VERSION,
         boot_timestamp="boot-1",
     )
-    await _setup_entry(hass, marker=marker)
+    entry = await _setup_entry(hass, marker=marker)
+    await _await_startup_task(hass, entry)
     issue = ir.async_get(hass).issues.get((DOMAIN, "unclean_shutdown"))
     assert issue is not None
     # Warning, not info: this Home Assistant release has no info severity.
@@ -310,6 +328,7 @@ async def test_startup_runs_when_already_started(hass: HomeAssistant) -> None:
         hass,
         options={CONF_PRE_SCRIPTS: [], CONF_POST_SCRIPTS: ["script.probe_post"]},
     )
+    await _await_startup_task(hass, entry)
     assert entry.runtime_data.reason is not None
     assert len(POST_EVENTS) == 1
     # Firing STARTED again must not duplicate the run.
@@ -590,10 +609,16 @@ async def test_post_progress_persists_each_completed_hook(
         hass,
         options={CONF_POST_SCRIPTS: ["script.post_fail", "script.post_slow"]},
     )
-    await hass.async_block_till_done()
-    # The first hook failed fast; the slow one is still running: the failure
-    # is already persisted, without waiting for the end of the run.
-    stored = await RestartHooksStore(hass).async_load()
+    # Mid-run milestone: the first hook failed fast and the slow one is still
+    # running. Poll the Store because block_till_done does not wait out the
+    # suspended startup task; the failure must persist before the run ends.
+    stored = None
+    for _ in range(300):
+        await hass.async_block_till_done()
+        stored = await RestartHooksStore(hass).async_load()
+        if stored is not None and stored.outstanding:
+            break
+        await asyncio.sleep(0.1)
     assert stored is not None
     outstanding = stored.outstanding
     assert len(outstanding) == 1
@@ -905,7 +930,7 @@ async def test_reload_before_started_keeps_session(hass: HomeAssistant) -> None:
         started_count
     )
     await hass.async_start()
-    await hass.async_block_till_done()
+    await _await_startup_task(hass, entry)
     assert len(POST_EVENTS) == 1
     assert entry.runtime_data.post_results == [
         {"script": "script.probe_post", "status": "ok"}
@@ -939,6 +964,7 @@ async def test_remove_entry_clears_store_and_issues(
         options={CONF_PRE_SCRIPTS: ["script.probe_fail"]},
         marker=marker,
     )
+    await _await_startup_task(hass, entry)
     assert ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}")) is not None
     assert await RestartHooksStore(hass).async_load() is not None
     await hass.config_entries.async_remove(entry.entry_id)
@@ -951,7 +977,7 @@ async def test_remove_entry_clears_store_and_issues(
     entry2 = MockConfigEntry(domain=DOMAIN, data={}, options={})
     entry2.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry2.entry_id)
-    await hass.async_block_till_done()
+    await _await_startup_task(hass, entry2)
     assert entry2.runtime_data.reason == "first_start"
     assert entry2.runtime_data.clean is None
     assert ir.async_get(hass).issues.get((DOMAIN, "unclean_shutdown")) is None
@@ -976,7 +1002,7 @@ async def test_reload_runs_nothing_new(hass: HomeAssistant) -> None:
             options={CONF_POST_SCRIPTS: ["script.probe_post"]},
             marker=_clean_marker(),
         )
-        await hass.async_block_till_done()
+        await _await_startup_task(hass, entry)
     assert entry.runtime_data.reason == "restart"
     assert len(POST_EVENTS) == 1
     assert len(started_events) == 1
@@ -1056,7 +1082,7 @@ async def test_deleted_script_with_registry_entry_pruned_and_skipped(
             options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
             marker=marker,
         )
-        await hass.async_block_till_done()
+        await _await_startup_task(hass, entry)
         assert classify_hook_ref(
             hass, ref, await _async_script_config_keys(hass)
         ) == "deleted"
@@ -1153,7 +1179,7 @@ async def test_renamed_then_replaced_script_pruned_as_deleted(
             options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
             marker=marker,
         )
-        await hass.async_block_till_done()
+        await _await_startup_task(hass, entry)
         assert classify_hook_ref(hass, ref, keys) == "deleted"
         assert entry.runtime_data.outstanding == {}
         assert entry.runtime_data.post_results == []
@@ -1391,7 +1417,7 @@ async def test_renamed_collision_with_invalid_body_keeps_failure(
             },
             marker=marker,
         )
-        await hass.async_block_till_done()
+        await _await_startup_task(hass, entry)
         assert set(entry.runtime_data.outstanding) == {
             f"pre:{new_ref}",
             f"post:{new_ref}",
@@ -1904,7 +1930,7 @@ async def test_deleted_script_registry_removed_pruned_and_skipped(
         options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
         marker=marker,
     )
-    await hass.async_block_till_done()
+    await _await_startup_task(hass, entry)
     assert entry.runtime_data.outstanding == {}
     assert entry.runtime_data.post_results == []
     assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
@@ -1957,7 +1983,7 @@ async def test_disabled_script_pruned_and_skipped(
         options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
         marker=marker,
     )
-    await hass.async_block_till_done()
+    await _await_startup_task(hass, entry)
     assert entry.runtime_data.outstanding == {}
     assert entry.runtime_data.post_results == []
     assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
@@ -2056,7 +2082,7 @@ async def test_v1_marker_failure_seeded_to_outstanding(
         },
     }
     entry = await _setup_entry(hass, options={CONF_PRE_SCRIPTS: ["script.probe_fail"]})
-    await hass.async_block_till_done()
+    await _await_startup_task(hass, entry)
     assert set(entry.runtime_data.outstanding) == {f"pre:{registry_id}"}
     issue = ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}"))
     assert issue is not None and issue.active
