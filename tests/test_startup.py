@@ -23,7 +23,7 @@ from homeassistant.helpers.entity_component import EntityComponent
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.restart_hooks import _async_boot_timestamp
+from custom_components.restart_hooks import _OWNER_KEY, _async_boot_timestamp
 from custom_components.restart_hooks.const import (
     CONF_POST_SCRIPTS,
     CONF_PRE_SCRIPTS,
@@ -491,7 +491,11 @@ async def test_pre_failure_flows_from_shutdown_to_next_startup(
     assert stored.phase == "clean"
     assert len(stored.outstanding) == 1
     # Next HA session, same disk store: the issue is raised again.
+    # A fresh HA session: clear the entry session record and the
+    # hass-level lifecycle owner (the shutdown flag must not leak
+    # across the simulated restart).
     hass.data.pop(DOMAIN)
+    hass.data.pop(_OWNER_KEY)
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -627,7 +631,11 @@ async def test_prunes_failures_for_removed_hooks(
         }
     )
     await RestartHooksStore(hass).async_save(marker2)
+    # A fresh HA session: clear the entry session record and the
+    # hass-level lifecycle owner (the shutdown flag must not leak
+    # across the simulated restart).
     hass.data.pop(DOMAIN)
+    hass.data.pop(_OWNER_KEY)
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -693,7 +701,11 @@ async def test_renamed_successful_post_clears_stable_issue(
         "script.probe_post", new_entity_id="script.probe_renamed"
     )
     await hass.async_block_till_done()
+    # A fresh HA session: clear the entry session record and the
+    # hass-level lifecycle owner (the shutdown flag must not leak
+    # across the simulated restart).
     hass.data.pop(DOMAIN)
+    hass.data.pop(_OWNER_KEY)
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)

@@ -43,6 +43,13 @@ from custom_components.restart_hooks.const import (
 )
 from custom_components.restart_hooks.store import RestartHooksStore
 
+# The whole shutdown job (hooks, turn-off, cancel waits) must return by
+# the 15 s D13 cap. The tolerance covers only loop scheduling around the
+# test's own clock reads, not integration work.
+STOP_CAP_SECONDS = 15.0
+STOP_SCHEDULING_TOLERANCE = 0.5
+
+
 CONFIRM_TAIL = [
     {"variables": {"hook_result": {"ok": True}}},
     {"stop": "done", "response_variable": "hook_result"},
@@ -133,10 +140,15 @@ def _final_write_count(hass: HomeAssistant) -> int:
     return hass.bus.async_listeners().get("homeassistant_final_write", 0)
 
 
-async def test_final_write_listener_removed_on_unload(
-    hass: HomeAssistant,
+async def test_final_write_listener_kept_on_unload(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
 ) -> None:
-    """Unloading before FINAL_WRITE removes the pending save listener."""
+    """Unloading before FINAL_WRITE keeps the pending save listener (S1/P4).
+
+    The listener lives in the hass-level owner, not in per-entry unload
+    hooks, so a reload during shutdown cannot lose the clean marker. It
+    fires exactly once at FINAL_WRITE and cleans itself up.
+    """
     entry = await _setup_entry(hass, {CONF_PRE_SCRIPTS: ["script.probe_pre"]})
     before = _final_write_count(hass)
     await _async_shutdown_job(hass, entry)
@@ -144,7 +156,17 @@ async def test_final_write_listener_removed_on_unload(
     assert _final_write_count(hass) == before + 1
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    assert _final_write_count(hass) == before
+    assert _final_write_count(hass) == before + 1
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    # Our listener fired exactly once: the clean marker is saved and the
+    # pending record is cleared with it (core's own one-shot FINAL_WRITE
+    # listeners are consumed by the fire too).
+    from custom_components.restart_hooks import _owner
+
+    assert not _owner(hass).final_write_pending
+    stored = hass_storage["restart_hooks"]["data"]
+    assert stored["phase"] == "clean"
 
 
 async def test_unload_after_final_write_logs_no_error(
@@ -709,7 +731,9 @@ async def test_cancelled_future_in_session_starts_fresh_run(
     await hass.async_block_till_done()
     stale: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     stale.cancel()
-    hass.data[DOMAIN]["shutdown_future"] = stale
+    from custom_components.restart_hooks import _owner
+
+    _owner(hass).shutdown_future = stale
     await _async_shutdown_job(hass, entry)
     await hass.async_block_till_done()
     assert events == ["pre_ran"]
@@ -795,7 +819,9 @@ async def test_slow_turn_off_single_call_and_stop_within_cap(
     await asyncio.sleep(0.5)
     await hass.async_block_till_done()
 
-    assert elapsed < 16, f"stop took {elapsed:.2f} s"
+    assert elapsed < STOP_CAP_SECONDS + STOP_SCHEDULING_TOLERANCE, (
+        f"stop took {elapsed:.2f} s"
+    )
     assert [phase for phase, _ in turn_off_calls] == ["start", "end"]
     if expected_status == "timeout":
         expected = {
