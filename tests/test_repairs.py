@@ -10,9 +10,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.restart_hooks import _owner
+from custom_components.restart_hooks import (
+    _owner,
+    _shutdown_marker,
+    _store_save,
+)
 from custom_components.restart_hooks.const import (
     CONF_POST_SCRIPTS,
     CONF_PRE_SCRIPTS,
@@ -131,6 +136,56 @@ async def test_fix_flow_missing_entry_aborts(hass: HomeAssistant) -> None:
     assert result["type"] is data_entry_flow.FlowResultType.ABORT
     assert result["reason"] == "already_fixed"
     # The stale issue is cleaned up as part of the abort.
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
+
+
+async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
+    """Item 1: a save racing the confirm neither resurrects nor loses.
+
+    The concurrent save carries a failure the flow must keep; the flow
+    must still remove its own key instead of writing a stale copy over
+    the landed save.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    owner = _owner(hass)
+    await owner.lock.acquire()
+    try:
+        flow = asyncio.ensure_future(
+            manager.async_configure(result["flow_id"], {})
+        )
+        await asyncio.sleep(0.1)
+        data = entry.runtime_data
+        raced = dict(
+            data.outstanding, **{f"post:{ref}-extra": _failure("script.new")}
+        )
+        save = asyncio.ensure_future(
+            _store_save(
+                hass,
+                data.store,
+                _shutdown_marker(
+                    "clean", dt_util.utcnow(), [], [], raced, None
+                ),
+            )
+        )
+        await asyncio.sleep(0.1)
+    finally:
+        owner.lock.release()
+    flow_result = await flow
+    await save
+
+    assert flow_result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert f"pre:{ref}" not in entry.runtime_data.outstanding
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert f"pre:{ref}" not in stored.outstanding
+    assert f"post:{ref}" in stored.outstanding
+    assert f"post:{ref}-extra" in stored.outstanding
     assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
 
 

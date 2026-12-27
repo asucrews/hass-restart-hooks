@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any
 
@@ -10,10 +13,12 @@ from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
-from . import _owner_locked, _write_marker
+from . import _owner, _owner_locked
 from .const import DOMAIN, SAVE_DRAIN_TIMEOUT
 from .issues import hook_issue_id
 from .store import RestartHooksStore
+
+LOG = logging.getLogger(__name__)
 
 
 async def async_create_fix_flow(
@@ -58,16 +63,28 @@ class ClearHookWarningFlow(RepairsFlow):
             for key in marker.outstanding
         )
 
-    async def _clear_hook_failure(self) -> bool:
-        """Remove the issue's failure from runtime and store. True if removed.
+    async def _clear_hook_failure(self) -> str:
+        """Remove the issue's failure from runtime and store.
 
-        Ordering goes through the lifecycle lock like every other Store
-        write (S1); the write itself goes through _write_marker so a
-        removal racing the confirm still wins.
+        Returns "cleared" when the failure is gone, "already_fixed" when
+        nothing backed the issue any more. Ordered against concurrent
+        Store saves:
+
+        1. Pop the key from every live copy first: any marker built
+           after this instant cannot carry the cleared key back.
+        2. Drain in-flight writes WITHOUT holding the lock: a queued
+           write needs the lock for its gate to land, so holding the
+           lock across the drain would starve exactly the writes being
+           waited for. Afterwards every save dispatched before the pop
+           has landed.
+        3. Load, modify and save under ONE lock hold with a direct
+           Store write (a tracked task would gate-wait on the lock this
+           holds). The removed/generation guards mirror _write_marker,
+           including self-cleanup when removal won the race.
         """
         hass = self.hass
+        store = RestartHooksStore(hass)
         cleared = False
-        new_marker = None
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT):
             for entry in hass.config_entries.async_entries(DOMAIN):
                 outstanding = getattr(
@@ -82,8 +99,20 @@ class ClearHookWarningFlow(RepairsFlow):
                 ]:
                     outstanding.pop(key, None)
                     cleared = True
+        owner = _owner(hass)
+        pending = [
+            task for task in list(owner.inflight_writes) if not task.done()
+        ]
+        if pending:
+            await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
+        async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (owner, _locked):
+            if _owner(hass) is not owner or owner.removed:
+                # Removal won: it already dropped the issues, and any
+                # later write self-cleans.
+                return "already_fixed"
+            generation = owner.generation
             try:
-                marker = await RestartHooksStore(hass).async_load()
+                marker = await store.async_load()
             except Exception:  # noqa: BLE001 - unreadable store, runtime only
                 marker = None
             if marker is not None:
@@ -93,13 +122,25 @@ class ClearHookWarningFlow(RepairsFlow):
                     if not _backs_issue(hass, key, self.issue_id)
                 }
                 if len(remaining) != len(marker.outstanding):
-                    new_marker = replace(marker, outstanding=remaining)
                     cleared = True
-        if new_marker is not None:
-            await _write_marker(hass, RestartHooksStore(hass), new_marker)
+                    new_marker = replace(marker, outstanding=remaining)
+                    try:
+                        await store.async_save(new_marker)
+                    except Exception:  # noqa: BLE001 - best effort
+                        LOG.exception("Restart Hooks: could not save marker")
+            if owner.removed:
+                # Removal landed during the write: drop what was just
+                # written so nothing survives removal (P5).
+                with suppress(Exception):
+                    await store.async_remove()
+                return "already_fixed"
+            if _owner(hass) is not owner or owner.generation != generation:
+                return "already_fixed"
         if cleared:
             ir.async_delete_issue(hass, DOMAIN, self.issue_id)
-        return cleared
+            return "cleared"
+        ir.async_delete_issue(hass, DOMAIN, self.issue_id)
+        return "already_fixed"
 
     async def _async_show_confirm(self) -> RepairsFlowResult:
         """Show the confirm step, with the issue's placeholders when known."""
@@ -129,7 +170,7 @@ class ClearHookWarningFlow(RepairsFlow):
         """Handle the confirm step of the fix flow."""
         if user_input is None:
             return await self._async_show_confirm()
-        if await self._clear_hook_failure():
+        if await self._clear_hook_failure() == "cleared":
             return self.async_create_entry(data={})
         ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
         return self.async_abort(reason="already_fixed")
