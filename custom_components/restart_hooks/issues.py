@@ -188,10 +188,9 @@ def prune_outstanding(
     """Drop outstanding failures for hooks that are gone (D16, D18).
 
     A failure is kept only while its hook is still configured (in this
-    startup's pre/post refs) and its script still exists: deleting a script
-    from YAML leaves a restored registry entry with no state, and a disabled
-    script counts as gone too. Pruned failures have their Repairs issue
-    deleted; they are not re-raised.
+    startup's pre/post refs) and its script still exists (registry entry
+    plus script service; a disabled script counts as gone too). Pruned
+    failures have their Repairs issue deleted; they are not re-raised.
     """
     kept: dict[str, dict[str, Any]] = {}
     for key, item in outstanding.items():
@@ -206,6 +205,31 @@ def prune_outstanding(
         )
         async_delete_issue(hass, DOMAIN, hook_issue_id(hass, hook, ref))
     return kept
+
+
+def drop_hook_failure(
+    hass: HomeAssistant,
+    outstanding: dict[str, dict[str, Any]],
+    hook: str,
+    ref: str,
+    reason: str,
+) -> None:
+    """Drop one hook's outstanding failure and Repairs issue (P2/P3 gate).
+
+    Used when a dispatch skips a hook whose script is gone or disabled
+    (``reason`` is ``"deleted"``, ``"disabled"`` or ``"removed"``): the hook
+    never ran, so nothing new is recorded. Mutates ``outstanding`` in place.
+    """
+    key = f"{hook}:{ref}"
+    if key in outstanding:
+        del outstanding[key]
+    LOG.info(
+        "Restart Hooks: skipping %s hook %s (%s)",
+        hook,
+        ref,
+        reason,
+    )
+    async_delete_issue(hass, DOMAIN, hook_issue_id(hass, hook, ref))
 
 
 def sweep_stale_hook_issues(

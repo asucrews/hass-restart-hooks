@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from homeassistant.core import HomeAssistant, split_entity_id
@@ -66,6 +66,8 @@ async def async_run_hooks(
     started: Callable[[str], None] | None = None,
     abort: Callable[[], bool] | None = None,
     cleanup_state: dict[str, str] | None = None,
+    gate: Callable[[str], Awaitable[str]] | None = None,
+    on_skip: Callable[[str, str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run scripts in order and return one result dict per script.
 
@@ -78,6 +80,10 @@ async def async_run_hooks(
     ``cleanup_state`` maps a hook ref to its cleanup status; the timed-out
     hook records there so an outer cancellation handler never issues a second
     turn-off for the same attempt (F1: one cleanup owner per attempt).
+    ``gate`` is awaited with each ref immediately before its hook invocation;
+    a verdict other than ``"ok"`` skips the hook entirely — no run, no
+    result — and ``on_skip`` is called with the ref and verdict so the caller
+    can drop its failure and issue (P2/P3: per-hook liveness).
     """
     results: list[dict[str, Any]] = []
     deadline: float | None = None
@@ -90,6 +96,14 @@ async def async_run_hooks(
             progress(result)
 
     for ref in scripts:
+        if gate is not None:
+            verdict = await gate(ref)
+            if verdict != "ok":
+                # Gone or disabled since the run started (P2/P3): skip
+                # silently here; the caller drops the failure and issue.
+                if on_skip is not None:
+                    on_skip(ref, verdict)
+                continue
         if abort is not None and abort():
             _record(
                 {
@@ -150,27 +164,64 @@ def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
     return state.attributes.get("last_triggered")
 
 
-def hook_script_gone(hass: HomeAssistant, ref: str) -> bool:
-    """Return True when a configured hook ref no longer names a live script.
+def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
+    """Classify a configured hook ref: ``"ok"``, ``"deleted"`` or ``"disabled"``.
 
-    A script deleted from YAML keeps a restored registry entry with a
-    restored ``unavailable`` state but no service; a disabled script (D18)
-    counts as gone too. Such hooks are pruned from the outstanding map
-    (D16), skipped in both dispatches, and never raise: only scripts that
-    still exist can fail.
+    The check is registry-only, never the state machine: a rename or load
+    gap briefly has no state while the script still exists, and such a hook
+    must keep its outstanding failure (P2). A script deleted from YAML keeps
+    a restored registry entry, but its service is gone — that missing service
+    is the deletion signal. A disabled script (D18) counts as removed.
     """
     registry = er.async_get(hass)
     entity_id = er.async_resolve_entity_id(registry, ref)
-    candidate = entity_id or (str(ref) if "." in str(ref) else None)
-    if candidate is None:
-        return True
-    entry = registry.async_get(candidate)
-    if entry is not None and entry.disabled:
-        return True
-    state = hass.states.get(candidate)
-    if state is None:
-        return True
-    return state.state == "unavailable" and bool(state.attributes.get("restored"))
+    entry = None
+    if entity_id is not None:
+        entry = registry.async_get(entity_id)
+    if entry is None and "." in str(ref):
+        entry = registry.async_get(str(ref))
+    if entry is None:
+        return "deleted"
+    if entry.disabled:
+        return "disabled"
+    service = entry.unique_id or entry.entity_id.partition(".")[2]
+    object_id = entry.entity_id.partition(".")[2]
+    if hass.services.has_service("script", service) or (
+        object_id and hass.services.has_service("script", object_id)
+    ):
+        return "ok"
+    return "deleted"
+
+
+def hook_script_gone(hass: HomeAssistant, ref: str) -> bool:
+    """Return True when a configured hook ref no longer names a live script.
+
+    Deleted (D16) and disabled (D18) hooks are pruned from the outstanding
+    map, skipped in both dispatches, and never raise: only scripts that
+    still exist can fail. See :func:`classify_hook_ref`.
+    """
+    return classify_hook_ref(hass, ref) != "ok"
+
+
+async def check_hook_dispatch(
+    hass: HomeAssistant, entry_id: str, ref: str
+) -> str:
+    """Gate one hook invocation: ``"ok"``, or why it must not run (S1).
+
+    Under the lifecycle lock, the entry must still be loaded and not
+    removed, and the script ref must still resolve to a live script (S2).
+    Anything else stops the dispatch: a second hook never starts after its
+    entry was removed (P1).
+    """
+    from . import _owner
+
+    owner = _owner(hass)
+    async with owner.lock:
+        if owner.removed:
+            return "removed"
+        if hass.config_entries.async_get_entry(entry_id) is None:
+            return "removed"
+        return classify_hook_ref(hass, ref)
 
 
 async def _async_turn_off_hook(
