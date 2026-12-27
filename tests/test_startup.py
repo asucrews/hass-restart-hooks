@@ -2659,6 +2659,35 @@ async def test_empty_domain_keeps_failures(hass: HomeAssistant) -> None:
         ) == 2
 
 
+async def test_config_read_runs_off_loop(hass: HomeAssistant) -> None:
+    """V8: the synchronous config read runs in the executor, not on loop.
+
+    The YAML load, section walk and core-schema validation are one executor
+    job; only the package merge stays on the loop (it awaits integration
+    loading). The spy asserts the read's sync work went through
+    async_add_executor_job.
+    """
+    from unittest.mock import patch
+
+    from custom_components.restart_hooks.runner import _read_config_blocking
+
+    files = {"configuration.yaml": "script:\n  ok_hook:\n    sequence: []\n"}
+    with patch_yaml_files(files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
+        await hass.async_block_till_done()
+        calls: list[str] = []
+        orig = hass.async_add_executor_job
+
+        async def spy(func: Any, *args: Any) -> Any:
+            calls.append(getattr(func, "__name__", repr(func)))
+            return await orig(func, *args)
+
+        with patch.object(hass, "async_add_executor_job", spy):
+            assert await _async_script_config_keys(hass) == {"ok_hook"}
+        assert _read_config_blocking.__name__ in calls
+
+
 async def test_deleted_script_registry_removed_pruned_and_skipped(
     hass: HomeAssistant,
 ) -> None:
