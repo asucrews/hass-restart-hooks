@@ -65,6 +65,7 @@ async def async_run_hooks(
     progress: Callable[[dict[str, Any]], None] | None = None,
     started: Callable[[str], None] | None = None,
     abort: Callable[[], bool] | None = None,
+    cleanup_state: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run scripts in order and return one result dict per script.
 
@@ -74,6 +75,9 @@ async def async_run_hooks(
     ``started`` with the hook ref before each hook attempt. When ``abort``
     returns True the remaining hooks are recorded as skipped without running:
     post hooks pass ``hass.is_stopping`` so they never continue into shutdown.
+    ``cleanup_state`` maps a hook ref to its cleanup status; the timed-out
+    hook records there so an outer cancellation handler never issues a second
+    turn-off for the same attempt (F1: one cleanup owner per attempt).
     """
     results: list[dict[str, Any]] = []
     deadline: float | None = None
@@ -110,7 +114,7 @@ async def async_run_hooks(
             timeout = min(timeout, remaining)
         if started is not None:
             started(ref)
-        _record(await run_one_hook(hass, ref, timeout, variables))
+        _record(await run_one_hook(hass, ref, timeout, variables, cleanup_state))
     return results
 
 
@@ -146,12 +150,41 @@ def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
     return state.attributes.get("last_triggered")
 
 
-async def _async_turn_off_hook(hass: HomeAssistant, entity_id: str | None) -> None:
+def hook_script_gone(hass: HomeAssistant, ref: str) -> bool:
+    """Return True when a configured hook ref no longer names a live script.
+
+    A script deleted from YAML keeps a restored registry entry with a
+    restored ``unavailable`` state but no service; a disabled script (D18)
+    counts as gone too. Such hooks are pruned from the outstanding map
+    (D16), skipped in both dispatches, and never raise: only scripts that
+    still exist can fail.
+    """
+    registry = er.async_get(hass)
+    entity_id = er.async_resolve_entity_id(registry, ref)
+    candidate = entity_id or (str(ref) if "." in str(ref) else None)
+    if candidate is None:
+        return True
+    entry = registry.async_get(candidate)
+    if entry is not None and entry.disabled:
+        return True
+    state = hass.states.get(candidate)
+    if state is None:
+        return True
+    return state.state == "unavailable" and bool(state.attributes.get("restored"))
+
+
+async def _async_turn_off_hook(
+    hass: HomeAssistant,
+    entity_id: str | None,
+    timeout: float = HOOK_TURN_OFF_WAIT,
+) -> None:
     """Turn off a hook's script after a timeout or cut (D17).
 
     Clears queued and still-running runs so a timed-out hook cannot act
     later. Bounded wait, counted inside the caller's budget; failures are
     logged, never raised. Non-script hooks and unknown entities are skipped.
+    A timed-out hook also turns off runs started by hand: use dedicated
+    hook scripts, not shared ones.
     """
     if entity_id is None or "." not in entity_id:
         return
@@ -159,16 +192,14 @@ async def _async_turn_off_hook(hass: HomeAssistant, entity_id: str | None) -> No
     if domain != "script":
         return
     try:
-        async with asyncio.timeout(HOOK_TURN_OFF_WAIT):
+        async with asyncio.timeout(timeout):
             await hass.services.async_call(
                 domain, "turn_off", {"entity_id": entity_id}, blocking=True
             )
     except TimeoutError:
         # Best effort: the stop signal was still sent.
         LOG.debug(
-            "Restart hook %s turn_off did not finish in %s s",
-            entity_id,
-            HOOK_TURN_OFF_WAIT,
+            "Restart hook %s turn_off did not finish in %s s", entity_id, timeout
         )
     except asyncio.CancelledError:
         # The caller itself is being cancelled: propagate.
@@ -182,8 +213,16 @@ async def run_one_hook(
     ref: str,
     timeout: float,
     variables: dict[str, Any] | None,
+    cleanup_state: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run one hook script and wait for it to finish (D12/B3 contract)."""
+    """Run one hook script and wait for it to finish (D12/B3 contract).
+
+    ``cleanup_state`` maps the hook ref to its cleanup status for the outer
+    sequence: a timed-out hook records ``STATUS_TIMEOUT`` there before its
+    turn-off, so a cancellation handler that fires while the turn-off is in
+    flight preserves the timeout result and never issues a second turn-off
+    for the same attempt (F1).
+    """
     try:
         domain, service, entity_id = _resolve_hook(hass, ref)
     except (ValueError, AttributeError) as err:
@@ -218,6 +257,11 @@ async def run_one_hook(
             record_id,
             timeout,
         )
+        # Recorded before the turn-off: if the job budget cancels the wait,
+        # the outer handler sees the timeout, preserves the result and
+        # skips its own turn-off (F1: one cleanup owner per attempt).
+        if cleanup_state is not None:
+            cleanup_state[ref] = STATUS_TIMEOUT
         await _async_turn_off_hook(hass, entity_id)
         return {"script": record_id, "status": STATUS_TIMEOUT, "error": "timeout"}
     except asyncio.CancelledError:

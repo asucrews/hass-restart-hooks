@@ -17,6 +17,7 @@ from homeassistant.core import (
     CoreState,
     Event,
     HomeAssistant,
+    ServiceRegistry,
     callback,
 )
 from homeassistant.helpers import entity_registry as er
@@ -246,13 +247,18 @@ async def test_pre_hooks_run_and_clean_marker_saved_at_final_write(
 async def test_failed_pre_hook_recorded_for_next_startup(
     hass: HomeAssistant,
 ) -> None:
-    """A failing pre hook is recorded in the results saved at FINAL_WRITE."""
+    """A failing pre hook is recorded in the results saved at FINAL_WRITE.
+
+    The failing script exists but overruns its timeout (F2: only scripts
+    that still exist can fail; refs to removed scripts are skipped, never
+    run).
+    """
     entry = await _setup_entry(
         hass,
         {
-            CONF_PRE_SCRIPTS: ["script.probe_missing", "script.probe_pre"],
+            CONF_PRE_SCRIPTS: ["script.probe_slow", "script.probe_pre"],
             CONF_PRE_HOOK_TIMEOUT: 10,
-            CONF_PRE_TOTAL_TIMEOUT: 15,
+            CONF_PRE_TOTAL_TIMEOUT: 40,
         },
     )
     await _async_shutdown_job(hass, entry)
@@ -262,7 +268,7 @@ async def test_failed_pre_hook_recorded_for_next_startup(
     stored = await RestartHooksStore(hass).async_load()
     assert stored is not None
     assert stored.phase == PHASE_CLEAN
-    assert [result["status"] for result in stored.pre_results] == ["error", "ok"]
+    assert [result["status"] for result in stored.pre_results] == ["timeout", "ok"]
 
 
 async def test_cancelled_job_keeps_partial_results(
@@ -738,3 +744,231 @@ async def test_renamed_script_hook_still_confirms(
     assert entry.runtime_data.pre_results == [
         {"script": "script.renamed", "status": "ok"}
     ]
+
+
+@pytest.mark.parametrize(
+    "limit,expected_status", [(13, "timeout"), (15, "no_confirmation")]
+)
+async def test_slow_turn_off_single_call_and_stop_within_cap(
+    hass: HomeAssistant, limit: float, expected_status: str
+) -> None:
+    """F1: one turn-off per timed-out hook; the job returns by the 15 s cap.
+
+    The turn-off service itself is slow (5 s). With a 13 s hook timeout the
+    hook already timed out when the 14 s budget cuts the cleanup, so the
+    result stays timeout and no second turn-off fires. With a 15 s hook
+    timeout the budget cuts the running hook instead. Either way the real
+    stop returns within the cap plus tolerance, with the cleanup finished.
+    """
+    entry = await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.probe_slow"],
+            CONF_PRE_HOOK_TIMEOUT: limit,
+            CONF_PRE_TOTAL_TIMEOUT: 15,
+        },
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+
+    turn_off_calls: list[tuple[str, float]] = []
+    real_unbound = ServiceRegistry.async_call
+    job_start = time.monotonic()
+
+    async def _slow_off(
+        self: Any, domain: str, service: str, data: Any = None, **kwargs: Any
+    ) -> Any:
+        if domain == "script" and service == "turn_off":
+            turn_off_calls.append(("start", time.monotonic() - job_start))
+            try:
+                await asyncio.sleep(5)
+            finally:
+                turn_off_calls.append(("end", time.monotonic() - job_start))
+            return None
+        return await real_unbound(self, domain, service, data, **kwargs)
+
+    with patch.object(ServiceRegistry, "async_call", _slow_off):
+        await hass.async_stop()
+    elapsed = time.monotonic() - job_start
+    # Let a lingering cleanup finish so the assertion sees it: the fixed
+    # code has nothing left running, the bug leaves the second call active.
+    await asyncio.sleep(0.5)
+    await hass.async_block_till_done()
+
+    assert elapsed < 16, f"stop took {elapsed:.2f} s"
+    assert [phase for phase, _ in turn_off_calls] == ["start", "end"]
+    if expected_status == "timeout":
+        expected = {
+            "script": "script.probe_slow",
+            "status": "timeout",
+            "error": "timeout",
+        }
+    else:
+        expected = {
+            "script": "script.probe_slow",
+            "status": "no_confirmation",
+            "error": "shutdown budget spent",
+        }
+    assert entry.runtime_data.pre_results == [expected]
+
+
+async def test_new_parallel_run_survives_slow_cleanup(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: no second turn-off during cleanup, so a fresh run survives it.
+
+    A slow-to-stop manual run makes the timed-out hook's turn-off span the
+    shutdown budget. The budget cut must not issue another turn-off: the
+    hook keeps its timeout and a parallel run started during the cleanup
+    completes. The shutdown job is called directly (a real stop would halt
+    scripts at STOP anyway); the slow-service and budget assertions are the
+    same. Budgets are shrunk so the test runs in seconds.
+    """
+    monkeypatch.setattr("custom_components.restart_hooks.JOB_HOOK_BUDGET", 6.0)
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data.get("n"))
+
+    hass.bus.async_listen("probe_ev", _record)
+
+    async def _slow_stop(_call: Any) -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            # A real device call takes a while to abort.
+            await asyncio.sleep(3)
+            raise
+
+    hass.services.async_register("test_slow", "stop_me", _slow_stop)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "par": {
+                    "mode": "parallel",
+                    "max": 10,
+                    "sequence": [
+                        {
+                            "choose": [
+                                {
+                                    "conditions": (
+                                        "{{ tag|default('hook') == 'old' }}"
+                                    ),
+                                    "sequence": [{"action": "test_slow.stop_me"}],
+                                }
+                            ],
+                            "default": [
+                                {
+                                    "delay": {
+                                        "seconds": (
+                                            "{{ 2.5 if tag|default('hook') == 'new' else 30 }}"
+                                        )
+                                    }
+                                }
+                            ],
+                        },
+                        {
+                            "event": "probe_ev",
+                            "event_data": {"n": "{{ tag|default('hook') }}_end"},
+                        },
+                    ],
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    entry = await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.par"],
+            CONF_PRE_HOOK_TIMEOUT: 4,
+            CONF_PRE_TOTAL_TIMEOUT: 15,
+        },
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    await hass.services.async_call("script", "par", {"tag": "old"}, blocking=False)
+    await asyncio.sleep(0.3)
+
+    turn_off_count = 0
+    real_unbound = ServiceRegistry.async_call
+    job_start = time.monotonic()
+
+    async def _new_run() -> None:
+        await asyncio.sleep(0.3)
+        await hass.services.async_call(
+            "script", "par", {"tag": "new"}, blocking=False
+        )
+
+    async def _spy(
+        self: Any, domain: str, service: str, data: Any = None, **kwargs: Any
+    ) -> Any:
+        nonlocal turn_off_count
+        if domain == "script" and service == "turn_off":
+            turn_off_count += 1
+            hass.async_create_task(_new_run())
+        return await real_unbound(self, domain, service, data, **kwargs)
+
+    with patch.object(ServiceRegistry, "async_call", _spy):
+        await asyncio.wait_for(
+            _async_shutdown_job(hass, entry), timeout=30
+        )
+    elapsed = time.monotonic() - job_start
+    await asyncio.sleep(2.5)
+    await hass.async_block_till_done()
+
+    assert elapsed < 9, f"job took {elapsed:.2f} s"
+    assert turn_off_count == 1
+    assert "new_end" in events
+    assert entry.runtime_data.pre_results == [
+        {"script": "script.par", "status": "timeout", "error": "timeout"}
+    ]
+
+
+async def test_reload_during_shutdown_keeps_final_write(
+    hass: HomeAssistant,
+) -> None:
+    """F3: a reload during the shutdown keeps the pending FINAL_WRITE write.
+
+    The entry is reloaded while the pre hook is still running. Unload must
+    not drop the pending clean-marker write, so the stored marker is clean
+    and still carries the completed pre failure.
+    """
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "pre": {
+                    "sequence": [
+                        {"delay": {"milliseconds": 600}},
+                        {"variables": {"hook_result": {"ok": False}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    entry = await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.pre"],
+            CONF_PRE_HOOK_TIMEOUT: 10,
+            CONF_PRE_TOTAL_TIMEOUT: 15,
+        },
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    stop = hass.async_create_task(hass.async_stop())
+    await asyncio.sleep(0.07)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await asyncio.wait_for(stop, 10)
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.phase == PHASE_CLEAN
+    assert [result["status"] for result in stored.pre_results] == ["no_confirmation"]
+    assert len(stored.outstanding) == 1

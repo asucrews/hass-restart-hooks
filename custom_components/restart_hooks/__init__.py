@@ -31,6 +31,7 @@ from .const import (
     CONF_PRE_TOTAL_TIMEOUT,
     DEFAULT_PRE_HOOK_TIMEOUT,
     DEFAULT_PRE_TOTAL_TIMEOUT,
+    HOOK_TURN_OFF_WAIT,
     JOB_CLEANUP_WAIT,
     JOB_HOOK_BUDGET,
     MAX_PRE_HOOK_TIMEOUT,
@@ -44,9 +45,11 @@ from .const import DOMAIN as DOMAIN
 from .issues import reconcile_outstanding
 from .runner import (
     STATUS_NO_CONFIRMATION,
+    STATUS_TIMEOUT,
     _async_turn_off_hook,
     _resolve_hook,
     async_run_hooks,
+    hook_script_gone,
 )
 from .startup import (
     _listen_once,
@@ -74,6 +77,12 @@ _SESSION_SHUTDOWN_FUTURE = "shutdown_future"
 _SESSION_POST_DONE = "post_completed"
 # Whether the restart_hooks_started event already fired this session.
 _SESSION_EVENT_FIRED = "startup_event_fired"
+# The pending FINAL_WRITE clean-marker write for this session (F3): the
+# remover for the registered listener, and whether one is registered. A
+# reload during shutdown keeps the listener so the marker is still written
+# exactly once; removal deletes it explicitly.
+_SESSION_FINAL_WRITE_PENDING = "final_write_pending"
+_SESSION_FINAL_WRITE_REMOVE = "final_write_remove"
 
 _boot_warning_logged = False
 
@@ -93,6 +102,12 @@ class RestartHooksData:
     startup_listeners: list[Callable[[], None]] = field(default_factory=list)
     startup_task: asyncio.Task[None] | None = None
     setup_complete: bool = False
+    # Fire-and-forget Store saves from the startup task (F4): cancelled and
+    # drained on unload/removal so no delayed write recreates a deleted
+    # marker.
+    pending_saves: set[asyncio.Task[None]] = field(default_factory=set)
+    # Set on entry removal: pending startup saves bail out instead of writing.
+    removed: bool = False
 
 
 type RestartHooksConfigEntry = ConfigEntry[RestartHooksData]
@@ -253,9 +268,22 @@ async def async_remove_entry(
     # getattr: HA drops runtime_data when the entry unloads before removal.
     data = getattr(entry, "runtime_data", None)
     if data is not None:
+        # Flag first: a pending startup save that wakes up now must bail
+        # out instead of recreating the marker (F4).
+        data.removed = True
         # Removal runs after unload, but cancel explicitly so no orphaned
         # startup task can recreate the store file after it is deleted.
         await async_cancel_startup(data)
+    session = _session(hass)
+    # Explicit cleanup of the pending FINAL_WRITE listener (F3): unload
+    # keeps it during a shutdown, but removal must drop it.
+    remover = session.pop(_SESSION_FINAL_WRITE_REMOVE, None)
+    if remover is not None:
+        try:
+            remover()
+        except Exception:  # noqa: BLE001 - removal is best effort
+            LOG.exception("Restart Hooks: could not remove the write listener")
+    session.pop(_SESSION_FINAL_WRITE_PENDING, None)
     store = RestartHooksStore(hass)
     try:
         await store.async_remove()
@@ -272,15 +300,21 @@ async def async_cancel_startup(data: RestartHooksData) -> None:
 
     Called at shutdown before the pre hooks (C3/C4), on unload and on removal
     so no orphaned task can run post hooks or write the Store afterwards.
+    Pending fire-and-forget Store saves are cancelled and drained too, so a
+    delayed save cannot recreate a deleted marker (F4).
     """
     task = data.startup_task
     data.startup_task = None
-    if task is None or task.done():
-        return
-    task.cancel()
-    await asyncio.wait((task,), timeout=STARTUP_CANCEL_WAIT)
-    if not task.done():
-        LOG.warning("Restart Hooks startup task did not stop; continuing anyway")
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.wait((task,), timeout=STARTUP_CANCEL_WAIT)
+        if not task.done():
+            LOG.warning("Restart Hooks startup task did not stop; continuing anyway")
+    saves = [save for save in list(data.pending_saves) if not save.done()]
+    for save in saves:
+        save.cancel()
+    if saves:
+        await asyncio.wait(saves, timeout=STARTUP_CANCEL_WAIT)
 
 
 def _timeout_option(
@@ -364,19 +398,33 @@ async def _pre_sequence(
     per_hook_timeout: float,
     total_timeout: float,
     state: dict[str, bool],
+    cleanup_deadline: float | None = None,
 ) -> None:
     """Run the pre hooks; the caller enforces the hard shutdown budget (D13).
 
     Results are appended to ``data.pre_results`` and reconciled into
     ``data.outstanding`` as each hook ends, so a cancelled run keeps partial
     results. An in-flight hook cut by the caller's bound never confirmed
-    success, so it is recorded as no_confirmation (D12), not ok. Never
-    raises except CancelledError.
+    success, so it is recorded as no_confirmation (D12), not ok — unless it
+    had already timed out, in which case the timeout result stands (F1).
+    Hooks whose script is gone (deleted or disabled, F2) are skipped, never
+    run. Never raises except CancelledError.
     """
+    live_refs: list[str] = []
+    for ref in refs:
+        if hook_script_gone(hass, ref):
+            LOG.info("Restart Hooks: skipping removed pre hook %s", ref)
+            continue
+        live_refs.append(ref)
     # (hook ref, recorded script name, entity id) for the hook currently
     # running. The recorded name resolves registry ids to entity ids, like
     # run_one_hook.
     current: tuple[str, str, str | None] | None = None
+    # F1: one cleanup owner per attempt. A hook that timed out records
+    # STATUS_TIMEOUT here before its turn-off; the cancellation handler
+    # below then preserves the timeout and skips its own turn-off instead
+    # of killing whatever runs next.
+    cleanup_state: dict[str, str] = {}
 
     def _started(ref: str) -> None:
         nonlocal current
@@ -398,33 +446,49 @@ async def _pre_sequence(
     try:
         await async_run_hooks(
             hass,
-            refs,
+            live_refs,
             per_hook_timeout=per_hook_timeout,
             total_timeout=total_timeout,
             started=_started,
             progress=_progress,
+            cleanup_state=cleanup_state,
         )
     except asyncio.CancelledError:
         if current is not None:
             ref, script, entity_id = current
-            cut: dict[str, Any] = {
-                "script": script,
-                "status": STATUS_NO_CONFIRMATION,
-                "error": (
-                    "shutdown budget spent"
-                    if state.get("budget_spent")
-                    else "interrupted before confirmation"
-                ),
-            }
+            if cleanup_state.get(ref) == STATUS_TIMEOUT:
+                # The hook had already timed out and its turn-off was cut
+                # by the budget: keep the timeout, never turn off twice.
+                cut: dict[str, Any] = {
+                    "script": script,
+                    "status": STATUS_TIMEOUT,
+                    "error": "timeout",
+                }
+            else:
+                cut = {
+                    "script": script,
+                    "status": STATUS_NO_CONFIRMATION,
+                    "error": (
+                        "shutdown budget spent"
+                        if state.get("budget_spent")
+                        else "interrupted before confirmation"
+                    ),
+                }
             data.pre_results.append(cut)
             data.outstanding = reconcile_outstanding(
                 data.outstanding, "pre", [ref], [cut]
             )
             current = None
-            # D17: stop the cut hook's script so it cannot act later. Best
-            # effort inside the bounded cleanup wait; never fails the job.
-            with suppress(asyncio.CancelledError):
-                await _async_turn_off_hook(hass, entity_id)
+            if cut["status"] != STATUS_TIMEOUT:
+                # D17: stop the cut hook's script so it cannot act later.
+                # Bounded by the caller's remaining cap (F1); never fails
+                # the job.
+                if cleanup_deadline is None:
+                    bound = HOOK_TURN_OFF_WAIT
+                else:
+                    bound = max(0.1, cleanup_deadline - time.monotonic())
+                with suppress(asyncio.CancelledError):
+                    await _async_turn_off_hook(hass, entity_id, bound)
         raise
     except Exception:  # noqa: BLE001 - one bad sequence never fails shutdown
         LOG.exception("Restart Hooks: pre-hook sequence failed")
@@ -490,10 +554,29 @@ async def _async_shutdown_job(
         hass.async_create_task(_save_clean())
 
     # Register the FINAL_WRITE listener first, before any await: it is the
-    # only shutdown write.
-    entry.async_on_unload(
-        _listen_once(hass, EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker)
-    )
+    # only shutdown write. Tracked in the session so a reload during the
+    # shutdown keeps it (F3) and a second job never registers another one.
+    if session.get(_SESSION_FINAL_WRITE_PENDING) is None:
+        remove_final_write = _listen_once(
+            hass, EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker
+        )
+        session[_SESSION_FINAL_WRITE_PENDING] = True
+        session[_SESSION_FINAL_WRITE_REMOVE] = remove_final_write
+
+        def _forget_final_write() -> None:
+            # Unload while the shutdown job is still running must not drop
+            # the pending write: the job still needs FINAL_WRITE to save
+            # the marker with the pre results (F3). Otherwise remove the
+            # listener exactly once.
+            future = session.get(_SESSION_SHUTDOWN_FUTURE)
+            if future is not None and not future.done():
+                return
+            remover = session.pop(_SESSION_FINAL_WRITE_REMOVE, None)
+            if remover is not None:
+                remover()
+            session.pop(_SESSION_FINAL_WRITE_PENDING, None)
+
+        entry.async_on_unload(_forget_final_write)
 
     seq: asyncio.Task[None] | None = None
     try:
@@ -535,9 +618,20 @@ async def _async_shutdown_job(
         # cancellation), so the in-flight hook is recorded with the right
         # reason.
         state: dict[str, bool] = {}
+        # Absolute cap for the whole job: hooks run until the hook budget,
+        # then cleanup (cancel wait, one bounded turn-off) shares the rest.
+        # The job always returns by job start + hook budget + cleanup wait.
+        job_cap = job_start + JOB_HOOK_BUDGET + JOB_CLEANUP_WAIT
         seq = asyncio.ensure_future(
             _pre_sequence(
-                hass, data, pre_scripts, per_hook_timeout, total_timeout, state
+                hass,
+                data,
+                pre_scripts,
+                per_hook_timeout,
+                total_timeout,
+                state,
+                # The cut hook's turn-off is bounded by this deadline (F1).
+                cleanup_deadline=job_cap,
             )
         )
 
@@ -555,7 +649,9 @@ async def _async_shutdown_job(
                 "Restart Hooks: pre hooks exceeded the shutdown budget; cancelling"
             )
             seq.cancel()
-            await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
+            await asyncio.wait(
+                (seq,), timeout=max(0.0, job_cap - time.monotonic())
+            )
             if not seq.done():
                 LOG.error(
                     "Restart Hooks: pre-hook sequence did not stop; "
