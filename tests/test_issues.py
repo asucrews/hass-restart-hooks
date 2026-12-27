@@ -10,6 +10,7 @@ from homeassistant.helpers import issue_registry as ir
 
 from custom_components.restart_hooks.const import DOMAIN
 from custom_components.restart_hooks.issues import (
+    hook_issue_id,
     raise_hook_issues,
     raise_outstanding_issues,
     raise_unclean_issue,
@@ -121,6 +122,36 @@ def test_reconcile_keeps_failures_until_ok() -> None:
         ],
     )
     assert set(cleared) == {"pre:id-two"}
+
+
+async def test_hook_issue_id_uses_stable_registry_id(
+    hass: HomeAssistant,
+) -> None:
+    """B6: issue ids use the registry id, so renames keep the same issue."""
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.setup import async_setup_component
+
+    assert await async_setup_component(
+        hass,
+        "script",
+        {"script": {"issue_probe": {"sequence": [{"delay": {"seconds": 1}}]}}},
+    )
+    await hass.async_block_till_done()
+    registry_entry = er.async_get(hass).async_get("script.issue_probe")
+    assert registry_entry is not None
+    registry_id = registry_entry.id
+    assert hook_issue_id(hass, "post", "script.issue_probe") == f"post_{registry_id}"
+    assert hook_issue_id(hass, "post", registry_id) == f"post_{registry_id}"
+    # Renaming the entity keeps the same issue id.
+    er.async_get(hass).async_update_entity(
+        "script.issue_probe", new_entity_id="script.issue_renamed"
+    )
+    await hass.async_block_till_done()
+    assert hook_issue_id(hass, "post", "script.issue_renamed") == f"post_{registry_id}"
+    assert hook_issue_id(hass, "post", registry_id) == f"post_{registry_id}"
+    # Unknown refs fall back to the entity-id scheme.
+    assert hook_issue_id(hass, "pre", "script.ghost") == "pre_ghost"
+    assert hook_issue_id(hass, "pre", "not-an-entity") == "pre_not-an-entity"
 
 
 async def test_outstanding_reraises_after_registry_loss(

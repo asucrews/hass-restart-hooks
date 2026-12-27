@@ -6,6 +6,8 @@ import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant, split_entity_id
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
     async_create_issue,
@@ -42,6 +44,25 @@ def _issue_id(hook: str, entity_id: str) -> str:
     return f"{hook}_{script}"
 
 
+def hook_issue_id(hass: HomeAssistant, hook: str, ref: str) -> str:
+    """Return the stable Repairs issue id for one hook (B6).
+
+    The id uses the entity registry id, so renames keep the same issue and a
+    later success clears it. Refs that are not in the registry (stale entity
+    ids, non-script services) fall back to the entity-id scheme.
+    """
+    stable = ref
+    if "." in ref:
+        entry = er.async_get(hass).async_get(ref)
+        if entry is not None:
+            stable = entry.id
+    try:
+        script = split_entity_id(stable)[1]
+    except (ValueError, AttributeError):
+        script = stable.replace(".", "_")
+    return f"{hook}_{script}"
+
+
 def _when(result: dict[str, Any], fallback: str) -> str:
     return str(result.get("at", fallback))
 
@@ -58,7 +79,7 @@ def raise_hook_issues(
     """
     for result in results:
         entity_id = str(result.get("script", "unknown"))
-        issue_id = _issue_id(hook, entity_id)
+        issue_id = hook_issue_id(hass, hook, entity_id)
         status = result.get("status")
         if status in _FAILED_STATUSES:
             error = str(result.get("error", "unknown error"))
@@ -130,7 +151,7 @@ def raise_outstanding_issues(
     is the source of truth: every startup re-raises whatever is still open.
     """
     for key, item in outstanding.items():
-        hook = key.partition(":")[0]
+        hook, _, ref = key.partition(":")
         if hook not in ("pre", "post"):
             continue
         entity_id = str(item.get("script", "unknown"))
@@ -144,7 +165,7 @@ def raise_outstanding_issues(
         async_create_issue(
             hass,
             DOMAIN,
-            _issue_id(hook, entity_id),
+            hook_issue_id(hass, hook, ref),
             is_fixable=False,
             is_persistent=False,
             severity=IssueSeverity.WARNING,
@@ -155,6 +176,59 @@ def raise_outstanding_issues(
                 "when": str(item.get("at", "unknown")),
             },
         )
+
+
+def prune_outstanding(
+    hass: HomeAssistant,
+    outstanding: dict[str, dict[str, Any]],
+    pre_refs: list[str],
+    post_refs: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Drop outstanding failures for hooks that are gone (D16).
+
+    A failure is kept only while its hook is still configured (in this
+    startup's pre/post refs) and its script still resolves in the entity
+    registry. Pruned failures have their Repairs issue deleted; they are not
+    re-raised.
+    """
+    registry = er.async_get(hass)
+    kept: dict[str, dict[str, Any]] = {}
+    for key, item in outstanding.items():
+        hook, _, ref = key.partition(":")
+        configured = pre_refs if hook == "pre" else post_refs if hook == "post" else []
+        if ref in configured and er.async_resolve_entity_id(registry, ref) is not None:
+            kept[key] = item
+            continue
+        LOG.info(
+            "Restart Hooks: dropping outstanding %s failure for removed hook",
+            key,
+        )
+        async_delete_issue(hass, DOMAIN, hook_issue_id(hass, hook, ref))
+    return kept
+
+
+def sweep_stale_hook_issues(
+    hass: HomeAssistant, outstanding: dict[str, dict[str, Any]]
+) -> None:
+    """Delete hook issues that no outstanding failure explains (B6).
+
+    Issue ids moved to the stable registry-id scheme; entity-id-based
+    leftovers from earlier versions (including renamed hooks that now report
+    under their registry id) match nothing and are removed. The unclean
+    issue is never touched.
+    """
+    expected = {
+        key.replace(":", "_", 1)
+        for key in outstanding
+        if key.partition(":")[0] in ("pre", "post")
+    }
+    for domain, issue_id in list(ir.async_get(hass).issues):
+        if domain != DOMAIN:
+            continue
+        if not (issue_id.startswith("pre_") or issue_id.startswith("post_")):
+            continue
+        if issue_id not in expected:
+            async_delete_issue(hass, domain, issue_id)
 
 
 def raise_unclean_issue(hass: HomeAssistant, when: str | None) -> None:

@@ -340,6 +340,151 @@ async def test_internally_cancelled_hook_is_no_confirmation(
     assert SIGNALS["events"] == [2]
 
 
+async def _setup_truth_scripts(hass: HomeAssistant) -> None:
+    """Scripts answering with truthy-but-not-True ok values (B3)."""
+    _reset_signals()
+    sequences: dict[str, Any] = {}
+    for name, value in [
+        ("reply_true", True),
+        ("reply_false_str", "false"),
+        ("reply_zero_str", "0"),
+        ("reply_unknown", "unknown"),
+        ("reply_one", 1),
+        ("reply_false", False),
+    ]:
+        sequences[name] = {
+            "sequence": [
+                {"variables": {"hook_result": {"ok": value}}},
+                {"stop": "done", "response_variable": "hook_result"},
+            ]
+        }
+    sequences["reply_missing"] = {"sequence": [{"delay": {"seconds": 0}}]}
+    assert await async_setup_component(hass, "script", {"script": sequences})
+    await hass.async_block_till_done()
+
+
+async def test_only_true_ok_confirms(hass: HomeAssistant) -> None:
+    """B3: ok must be exactly True; every other value is no_confirmation."""
+    await _setup_truth_scripts(hass)
+    results = await async_run_hooks(
+        hass,
+        [
+            "script.reply_true",
+            "script.reply_false_str",
+            "script.reply_zero_str",
+            "script.reply_unknown",
+            "script.reply_one",
+            "script.reply_false",
+            "script.reply_missing",
+        ],
+        per_hook_timeout=10,
+    )
+    assert [result["status"] for result in results] == [
+        "ok",
+        "no_confirmation",
+        "no_confirmation",
+        "no_confirmation",
+        "no_confirmation",
+        "no_confirmation",
+        "no_confirmation",
+    ]
+
+
+async def test_unknown_script_is_error_not_already_running(
+    hass: HomeAssistant,
+) -> None:
+    """A stale entity id (renamed/deleted script) records error, not ok."""
+    await _setup_hook_scripts(hass)
+    results = await async_run_hooks(
+        hass, ["script.ghost_that_never_existed"], per_hook_timeout=10
+    )
+    assert results == [
+        {
+            "script": "script.ghost_that_never_existed",
+            "status": "error",
+            "error": "script not found",
+        }
+    ]
+
+
+async def test_timeout_turns_off_the_hook_script(
+    hass: HomeAssistant,
+) -> None:
+    """D17: a timed-out hook's script is turned off, so it cannot act later."""
+    await _setup_hook_scripts(hass)
+    turn_off_calls: list[tuple[str, str, dict[str, Any]]] = []
+    real_unbound = type(hass.services).async_call
+
+    async def _spy(
+        self: Any,
+        domain: str,
+        service: str,
+        data: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        turn_off_calls.append((domain, service, dict(data or {})))
+        return await real_unbound(self, domain, service, data, **kwargs)
+
+    with patch.object(type(hass.services), "async_call", _spy):
+        results = await async_run_hooks(
+            hass, ["script.probe_slow"], per_hook_timeout=0.5
+        )
+    assert [result["status"] for result in results] == ["timeout"]
+    # The runner must explicitly turn the hook script off (D17); without
+    # that call a queued or detached run could still act afterwards.
+    assert ("script", "turn_off", {"entity_id": "script.probe_slow"}) in [
+        (domain, service, data)
+        for domain, service, data in turn_off_calls
+    ]
+    # probe_slow fires its event after a 2 s delay; turn_off must have
+    # stopped the run, so the event never fires.
+    await asyncio.sleep(2.5)
+    assert SIGNALS["events"] == []
+
+
+async def test_queued_hook_cleared_after_timeout(
+    hass: HomeAssistant,
+) -> None:
+    """D17/B8: a queued hook run is cleared, not executed after the timeout."""
+    _reset_signals()
+
+    @callback
+    def _record(event: Event) -> None:
+        SIGNALS["events"].append(event.data.get("n"))
+
+    hass.bus.async_listen("hook_probe", _record)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "queued_probe": {
+                    "mode": "queued",
+                    "max": 10,
+                    "sequence": [
+                        {"delay": {"seconds": 2}},
+                        {"event": "hook_probe", "event_data": {"n": "queued_end"}},
+                        *CONFIRM_TAIL,
+                    ],
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    # Occupy the script, then call the hook: it queues behind the manual run.
+    await hass.services.async_call(
+        "script", "queued_probe", {"tag": "manual"}, blocking=False
+    )
+    await asyncio.sleep(0.1)
+    results = await async_run_hooks(
+        hass, ["script.queued_probe"], per_hook_timeout=0.5
+    )
+    assert [result["status"] for result in results] == ["timeout"]
+    # The manual run finishes at ~2 s; the queued hook run must NOT execute.
+    await asyncio.sleep(2.5)
+    assert "queued_end" not in SIGNALS["events"]
+
+
 async def test_abort_skips_hooks_without_running(
     hass: HomeAssistant,
 ) -> None:

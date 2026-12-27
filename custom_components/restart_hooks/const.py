@@ -30,6 +30,9 @@ MAX_PRE_TOTAL_TIMEOUT: Final = 15.0
 # bounded wait lets an in-flight hook cancel so the job always returns ~15 s.
 JOB_HOOK_BUDGET: Final = 14.0
 JOB_CLEANUP_WAIT: Final = 1.0
+# Bounded wait for script.turn_off after a timed-out or cut hook (D17).
+# Best effort: the stop signal is sent at once; only the ack is bounded.
+HOOK_TURN_OFF_WAIT: Final = 2.0
 # Bounded wait when cancelling a running startup task at shutdown or removal.
 STARTUP_CANCEL_WAIT: Final = 1.0
 # After STARTED, retry the Supervisor boot time this long before computing

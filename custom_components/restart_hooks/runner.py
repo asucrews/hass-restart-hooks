@@ -7,14 +7,17 @@ entity's own ``script.<name>`` service with ``blocking=True``, which waits for
 the script run to finish. The service name is the script's config key
 (entity registry unique id), so renamed script entities keep working.
 
-Success contract (D12): a hook is ``ok`` only if the script call returns a
-service response with ``ok: true`` — the hook script ends with ``stop:`` plus
-``response_variable`` holding ``{"ok": true}``. Anything else (no response,
-``ok`` missing or false, an aborted or stopped run) is ``no_confirmation``,
-a failure for Repairs, unless it is an error, a timeout or an already-running
-script, which keep their own status. A hook that fails, is already running,
-is stopped externally or overruns its timeout is recorded and never stops
-the other hooks — only a cancellation of the job itself ends the run.
+Success contract (D12, B3): a hook is ``ok`` only if the script call returns
+a service response whose ``ok`` field is exactly ``True`` — the hook script
+ends with ``stop:`` plus ``response_variable`` holding ``{"ok": true}``.
+``"false"``, ``"0"``, ``"unknown"``, ``1`` and every other non-``True`` value
+are ``no_confirmation``, a failure for Repairs, and never clear an
+outstanding failure. Errors, timeouts and already-running scripts keep their
+own status. A hook that fails, is already running, is stopped externally or
+overruns its timeout is recorded and never stops the other hooks — only a
+cancellation of the job itself ends the run. A hook that times out (or is cut
+short) gets ``script.turn_off`` afterwards (D17) so queued and running runs
+are cleared; any script mode is allowed.
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant, split_entity_id
 from homeassistant.helpers import entity_registry as er
+
+from .const import HOOK_TURN_OFF_WAIT
 
 STATUS_OK: str = "ok"
 STATUS_TIMEOUT: str = "timeout"
@@ -141,19 +146,61 @@ def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
     return state.attributes.get("last_triggered")
 
 
+async def _async_turn_off_hook(hass: HomeAssistant, entity_id: str | None) -> None:
+    """Turn off a hook's script after a timeout or cut (D17).
+
+    Clears queued and still-running runs so a timed-out hook cannot act
+    later. Bounded wait, counted inside the caller's budget; failures are
+    logged, never raised. Non-script hooks and unknown entities are skipped.
+    """
+    if entity_id is None or "." not in entity_id:
+        return
+    domain, _, _ = entity_id.partition(".")
+    if domain != "script":
+        return
+    try:
+        async with asyncio.timeout(HOOK_TURN_OFF_WAIT):
+            await hass.services.async_call(
+                domain, "turn_off", {"entity_id": entity_id}, blocking=True
+            )
+    except TimeoutError:
+        # Best effort: the stop signal was still sent.
+        LOG.debug(
+            "Restart hook %s turn_off did not finish in %s s",
+            entity_id,
+            HOOK_TURN_OFF_WAIT,
+        )
+    except asyncio.CancelledError:
+        # The caller itself is being cancelled: propagate.
+        raise
+    except Exception as err:  # noqa: BLE001 - best effort cleanup
+        LOG.warning("Restart hook %s turn_off failed: %s", entity_id, err)
+
+
 async def run_one_hook(
     hass: HomeAssistant,
     ref: str,
     timeout: float,
     variables: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Run one hook script and wait for it to finish (D12 contract)."""
+    """Run one hook script and wait for it to finish (D12/B3 contract)."""
     try:
         domain, service, entity_id = _resolve_hook(hass, ref)
     except (ValueError, AttributeError) as err:
         LOG.warning("Restart hook %s is not a valid script entity: %s", ref, err)
         return {"script": ref, "status": STATUS_ERROR, "error": str(err)}
     record_id = entity_id or ref
+    if (
+        domain == "script"
+        and entity_id is not None
+        and er.async_get(hass).async_get(entity_id) is None
+        and hass.states.get(entity_id) is None
+    ):
+        # A stale entity id (renamed or deleted script): the service call
+        # below would not run anything, and the missing state would read as
+        # "already running". Record an honest error instead.
+        LOG.warning("Restart hook %s refers to an unknown script", record_id)
+        return {"script": record_id, "status": STATUS_ERROR, "error": "script not found"}
     watch_run = domain == "script" and entity_id is not None
     triggered_before = _last_triggered(hass, entity_id) if watch_run else None
     try:
@@ -171,6 +218,7 @@ async def run_one_hook(
             record_id,
             timeout,
         )
+        await _async_turn_off_hook(hass, entity_id)
         return {"script": record_id, "status": STATUS_TIMEOUT, "error": "timeout"}
     except asyncio.CancelledError:
         if _job_cancelled():
@@ -200,7 +248,7 @@ async def run_one_hook(
             "status": STATUS_ALREADY_RUNNING,
             "error": "already running",
         }
-    if isinstance(response, dict) and response.get("ok"):
+    if isinstance(response, dict) and response.get("ok") is True:
         return {"script": record_id, "status": STATUS_OK}
     LOG.warning(
         "Restart hook %s did not confirm success (response=%r)", record_id, response
