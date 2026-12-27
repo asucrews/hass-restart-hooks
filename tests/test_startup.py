@@ -19,6 +19,7 @@ from homeassistant.core import (
 )
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.entity_component import EntityComponent
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -917,3 +918,275 @@ async def test_reload_runs_nothing_new(hass: HomeAssistant) -> None:
     assert POST_EVENTS == []
     assert started_events == []
     assert ir.async_get(hass).issues.get((DOMAIN, "post_probe_post")) is None
+
+
+async def test_deleted_script_with_registry_entry_pruned_and_skipped(
+    hass: HomeAssistant,
+) -> None:
+    """F2: a YAML-deleted script is pruned and never runs.
+
+    Deleting a script from YAML leaves a restored registry entry but no
+    entity state. The seeded pre/post failures are dropped (not re-raised),
+    and the post dispatch skips the hook instead of recording a fresh
+    failure.
+    """
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "gone": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    ref = registry.async_get("script.gone").id
+    with patch.object(
+        EntityComponent, "async_prepare_reload", return_value={"script": {}}
+    ):
+        await hass.services.async_call("script", "reload", {}, blocking=True)
+    await hass.async_block_till_done()
+    # The registry keeps a restored placeholder entry with a restored
+    # unavailable state, but the entity and its service are gone.
+    leftover = hass.states.get("script.gone")
+    assert leftover is not None
+    assert leftover.state == "unavailable"
+    assert leftover.attributes.get("restored")
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.gone",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.gone",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.outstanding == {}
+    assert entry.runtime_data.post_results == []
+    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
+async def test_deleted_script_registry_removed_pruned_and_skipped(
+    hass: HomeAssistant,
+) -> None:
+    """F2: a script whose registry entry is gone is pruned and never runs.
+
+    The configured ref is a bare registry id that resolves to nothing. The
+    old failure is dropped, and the post dispatch skips the hook instead of
+    raising a fresh issue for the missing id.
+    """
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "gone": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    ref = registry.async_get("script.gone").id
+    registry.async_remove("script.gone")
+    await hass.async_block_till_done()
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.gone",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.gone",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.outstanding == {}
+    assert entry.runtime_data.post_results == []
+    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
+async def test_disabled_script_pruned_and_skipped(
+    hass: HomeAssistant,
+) -> None:
+    """D18: a disabled hook script counts as removed: pruned and skipped."""
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "dis": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    ref = registry.async_get("script.dis").id
+    registry.async_update_entity(
+        "script.dis", disabled_by=er.RegistryEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("script.dis") is None
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{ref}": {
+                "script": "script.dis",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            f"post:{ref}": {
+                "script": "script.dis",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.outstanding == {}
+    assert entry.runtime_data.post_results == []
+    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
+async def test_remove_during_pending_save_leaves_no_store_file(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """F4: removing the entry while a progress save is delayed writes nothing.
+
+    The per-hook save is held inside Store loading while the entry is
+    removed. Removal cancels and drains the pending save, so the marker is
+    gone afterwards — and re-adding the integration reports first_start,
+    not a false crash.
+    """
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "first": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": False}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+                "second": {
+                    "sequence": [
+                        {"delay": {"seconds": 30}},
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    # Defer startup until the load gate is in place: no race between the
+    # first progress save and the patch.
+    hass.set_state(CoreState.starting)
+    entry = await _setup_entry(
+        hass, options={CONF_POST_SCRIPTS: ["script.first", "script.second"]}
+    )
+    store = entry.runtime_data.store
+    gate = asyncio.Event()
+    release = asyncio.Event()
+    orig_load = store.async_load
+
+    async def _gated_load() -> ShutdownMarker | None:
+        gate.set()
+        await release.wait()
+        return await orig_load()
+
+    with patch.object(store, "async_load", _gated_load):
+        await hass.async_start()
+        # The first post hook fails at once; its progress save blocks in the
+        # gated load.
+        await asyncio.wait_for(gate.wait(), 10)
+        await hass.config_entries.async_remove(entry.entry_id)
+        assert DOMAIN not in hass_storage
+        release.set()
+        await hass.async_block_till_done()
+        assert DOMAIN not in hass_storage
+    options = {CONF_POST_SCRIPTS: ["script.first", "script.second"]}
+    entry2 = await _setup_entry(hass, options=options)
+    # No leftover running marker: a fresh session starts clean, not as a
+    # false crash.
+    assert entry2.runtime_data.reason == "first_start"
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.phase == PHASE_RUNNING
+
+
+async def test_v1_marker_failure_seeded_to_outstanding(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """A v1 marker's failing pre results become outstanding failures (note).
+
+    v1 stored results but no outstanding map; the migration seeds it so the
+    next startup re-raises whatever is still open (and prunes what is gone).
+    """
+    registry_id = await _setup_fail_script(hass)
+    hass_storage["restart_hooks"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": "restart_hooks",
+        "data": {
+            "phase": "clean",
+            "pre_results": [
+                {
+                    "script": "script.probe_fail",
+                    "status": "timeout",
+                    "error": "timeout",
+                }
+            ],
+        },
+    }
+    entry = await _setup_entry(hass, options={CONF_PRE_SCRIPTS: ["script.probe_fail"]})
+    await hass.async_block_till_done()
+    assert set(entry.runtime_data.outstanding) == {f"pre:{registry_id}"}
+    issue = ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}"))
+    assert issue is not None and issue.active

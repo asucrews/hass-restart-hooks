@@ -22,6 +22,7 @@ from .runner import (
     STATUS_NO_CONFIRMATION,
     STATUS_OK,
     STATUS_TIMEOUT,
+    hook_script_gone,
 )
 
 LOG = logging.getLogger(__name__)
@@ -184,19 +185,19 @@ def prune_outstanding(
     pre_refs: list[str],
     post_refs: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """Drop outstanding failures for hooks that are gone (D16).
+    """Drop outstanding failures for hooks that are gone (D16, D18).
 
     A failure is kept only while its hook is still configured (in this
-    startup's pre/post refs) and its script still resolves in the entity
-    registry. Pruned failures have their Repairs issue deleted; they are not
-    re-raised.
+    startup's pre/post refs) and its script still exists: deleting a script
+    from YAML leaves a restored registry entry with no state, and a disabled
+    script counts as gone too. Pruned failures have their Repairs issue
+    deleted; they are not re-raised.
     """
-    registry = er.async_get(hass)
     kept: dict[str, dict[str, Any]] = {}
     for key, item in outstanding.items():
         hook, _, ref = key.partition(":")
         configured = pre_refs if hook == "pre" else post_refs if hook == "post" else []
-        if ref in configured and er.async_resolve_entity_id(registry, ref) is not None:
+        if ref in configured and not hook_script_gone(hass, ref):
             kept[key] = item
             continue
         LOG.info(
@@ -215,13 +216,15 @@ def sweep_stale_hook_issues(
     Issue ids moved to the stable registry-id scheme; entity-id-based
     leftovers from earlier versions (including renamed hooks that now report
     under their registry id) match nothing and are removed. The unclean
-    issue is never touched.
+    issue is never touched. The expected set uses the same id helper as
+    the raise path, so a just-raised issue for an unmigrated dotted ref is
+    never swept (the helper falls back to the entity-id scheme for those).
     """
-    expected = {
-        key.replace(":", "_", 1)
-        for key in outstanding
-        if key.partition(":")[0] in ("pre", "post")
-    }
+    expected = set()
+    for key in outstanding:
+        hook, _, ref = key.partition(":")
+        if hook in ("pre", "post"):
+            expected.add(hook_issue_id(hass, hook, ref))
     for domain, issue_id in list(ir.async_get(hass).issues):
         if domain != DOMAIN:
             continue

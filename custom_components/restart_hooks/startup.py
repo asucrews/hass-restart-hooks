@@ -45,7 +45,12 @@ from .issues import (
     reconcile_outstanding,
     sweep_stale_hook_issues,
 )
-from .runner import STATUS_NO_CONFIRMATION, async_run_hooks
+from .runner import (
+    STATUS_NO_CONFIRMATION,
+    STATUS_TIMEOUT,
+    async_run_hooks,
+    hook_script_gone,
+)
 from .store import ShutdownMarker
 
 if TYPE_CHECKING:
@@ -290,13 +295,25 @@ async def _async_run_startup(
     )
     # B4: only hooks that have not completed this session run. An empty post
     # list keeps the loaded runtime results instead of clearing them (N6).
+    # Hooks whose script is gone (deleted or disabled, F2) are skipped:
+    # they stay cleared instead of raising fresh failures.
     session.setdefault(_SESSION_POST_DONE, [])
     done_refs = set(session[_SESSION_POST_DONE])
-    pending = [ref for ref in post_refs if ref not in done_refs]
+    pending: list[str] = []
+    for ref in post_refs:
+        if ref in done_refs:
+            continue
+        if hook_script_gone(hass, ref):
+            LOG.info("Restart Hooks: skipping removed post hook %s", ref)
+            continue
+        pending.append(ref)
     if pending and not done_refs:
         # Fresh run: drop the previous session's results first.
         data.post_results = []
     current: tuple[str, str | None] | None = None
+    # F1: one cleanup owner per attempt; shared with run_one_hook (see the
+    # cancellation handler below).
+    cleanup_state: dict[str, str] = {}
 
     def _started(ref: str) -> None:
         nonlocal current
@@ -309,7 +326,15 @@ async def _async_run_startup(
     def _save_progress() -> None:
         if hass.is_stopping or _shutdown_started(hass):
             return
-        hass.async_create_task(_save_running_marker(data, boot_timestamp))
+        if data.removed:
+            return
+        save_task = hass.async_create_task(
+            _save_running_marker(data, boot_timestamp)
+        )
+        # Tracked so unload/removal cancels and drains pending saves: a
+        # delayed save must never recreate a deleted marker (F4).
+        data.pending_saves.add(save_task)
+        save_task.add_done_callback(data.pending_saves.discard)
 
     def _progress(result: dict[str, Any]) -> None:
         nonlocal current
@@ -342,18 +367,27 @@ async def _async_run_startup(
             started=_started,
             progress=_progress,
             abort=lambda: hass.is_stopping or _shutdown_started(hass),
+            cleanup_state=cleanup_state,
         )
     except asyncio.CancelledError:
         if current is not None:
             # B5: the startup task was cancelled mid-hook (unload or
-            # shutdown). The hook never confirmed, so it is recorded as
-            # no_confirmation — not silently dropped.
+            # shutdown). The hook never confirmed, so it is recorded —
+            # not silently dropped. A hook that had already timed out
+            # keeps its timeout and gets no second turn-off (F1).
             ref, entity_id = current
-            cut: dict[str, Any] = {
-                "script": entity_id or ref,
-                "status": STATUS_NO_CONFIRMATION,
-                "error": "interrupted before confirmation",
-            }
+            if cleanup_state.get(ref) == STATUS_TIMEOUT:
+                cut: dict[str, Any] = {
+                    "script": entity_id or ref,
+                    "status": STATUS_TIMEOUT,
+                    "error": "timeout",
+                }
+            else:
+                cut = {
+                    "script": entity_id or ref,
+                    "status": STATUS_NO_CONFIRMATION,
+                    "error": "interrupted before confirmation",
+                }
             data.post_results.append(cut)
             data.outstanding = reconcile_outstanding(
                 data.outstanding, "post", [ref], [cut]
@@ -365,9 +399,10 @@ async def _async_run_startup(
             raise_hook_issues(
                 hass, "post", [cut], dt_util.utcnow().isoformat()
             )
-            # D17: stop the cut hook's script so it cannot act later.
-            with suppress(asyncio.CancelledError):
-                await _async_turn_off_hook(hass, entity_id)
+            if cut["status"] != STATUS_TIMEOUT:
+                # D17: stop the cut hook's script so it cannot act later.
+                with suppress(asyncio.CancelledError):
+                    await _async_turn_off_hook(hass, entity_id)
             _save_progress()
         raise
     _refresh_entities()
@@ -399,8 +434,12 @@ async def _save_running_marker(
     """Persist the running marker with the latest results (B5).
 
     Called after each completed post hook so a crash mid-run keeps earlier
-    failures. Best effort: failures are logged, never raised.
+    failures. Best effort: failures are logged, never raised. Bails out
+    when the entry was removed: a delayed save must never recreate a
+    deleted marker (F4).
     """
+    if data.removed:
+        return
     try:
         marker = await data.store.async_load()
         pre_results = data.pre_results or (marker.pre_results if marker else [])
