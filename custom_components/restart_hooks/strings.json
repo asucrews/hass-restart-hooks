@@ -37,7 +37,8 @@
           }
         },
         "abort": {
-          "already_fixed": "This failure was already cleared."
+          "already_fixed": "This failure was already cleared.",
+          "busy": "Restart Hooks is busy (startup or shutdown in progress). Try again in a moment."
         }
       }
     },
@@ -51,7 +52,8 @@
           }
         },
         "abort": {
-          "already_fixed": "This failure was already cleared."
+          "already_fixed": "This failure was already cleared.",
+          "busy": "Restart Hooks is busy (startup or shutdown in progress). Try again in a moment."
         }
       }
     },

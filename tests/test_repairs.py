@@ -239,6 +239,32 @@ def test_hook_issue_strings_render_context() -> None:
             assert "successful run" in confirm, (name, key)
 
 
+async def test_fix_flow_busy_when_lock_held(hass: HomeAssistant) -> None:
+    """Item 4: a held lifecycle lock aborts the confirm instead of racing.
+
+    The issue and the failure are kept so the user can retry once the
+    lock is free.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    owner = _owner(hass)
+    await owner.lock.acquire()
+    try:
+        result = await manager.async_configure(result["flow_id"], {})
+    finally:
+        owner.lock.release()
+
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "busy"
+    assert (DOMAIN, issue_id) in ir.async_get(hass).issues
+    assert f"pre:{ref}" in entry.runtime_data.outstanding
+
+
 async def test_fix_flow_serialized_with_save(hass: HomeAssistant) -> None:
     """V7: confirming while a Store save holds the lock waits for it."""
     entry, ref = await _seed_failure(hass)

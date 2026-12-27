@@ -89,8 +89,9 @@ class ClearHookWarningFlow(RepairsFlow):
         """Remove the issue's failure from runtime and store.
 
         Returns "cleared" when the failure is gone, "already_fixed" when
-        nothing backed the issue any more. Ordered against concurrent
-        Store saves:
+        nothing backed the issue any more, or "busy" when the lifecycle
+        lock was held and the confirm should be retried. Ordered against
+        concurrent Store saves:
 
         1. Pop the key from every live copy first: any marker built
            after this instant cannot carry the cleared key back.
@@ -107,7 +108,11 @@ class ClearHookWarningFlow(RepairsFlow):
         hass = self.hass
         store = RestartHooksStore(hass)
         cleared = False
-        async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT):
+        async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (_held, locked):
+            if not locked:
+                # The lifecycle is busy (startup or shutdown in progress):
+                # abort and let the user retry rather than race it.
+                return "busy"
             for data in _live_data_objects(hass):
                 for key in [
                     key
@@ -122,7 +127,12 @@ class ClearHookWarningFlow(RepairsFlow):
         ]
         if pending:
             await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
-        async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (owner, _locked):
+        async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (owner, locked):
+            if not locked:
+                # Same as above: the runtime pop already happened, but the
+                # disk still holds the failure, so the issue stays and a
+                # retry converges.
+                return "busy"
             if _owner(hass) is not owner or owner.removed:
                 # Removal won: it already dropped the issues, and any
                 # later write self-cleans.
@@ -154,9 +164,7 @@ class ClearHookWarningFlow(RepairsFlow):
             if _owner(hass) is not owner or owner.generation != generation:
                 return "already_fixed"
         if cleared:
-            ir.async_delete_issue(hass, DOMAIN, self.issue_id)
             return "cleared"
-        ir.async_delete_issue(hass, DOMAIN, self.issue_id)
         return "already_fixed"
 
     async def _async_show_confirm(self) -> RepairsFlowResult:
@@ -187,7 +195,13 @@ class ClearHookWarningFlow(RepairsFlow):
         """Handle the confirm step of the fix flow."""
         if user_input is None:
             return await self._async_show_confirm()
-        if await self._clear_hook_failure() == "cleared":
+        status = await self._clear_hook_failure()
+        if status == "cleared":
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return self.async_create_entry(data={})
+        if status == "busy":
+            # Keep the issue so the user can retry once the lifecycle
+            # lock is free.
+            return self.async_abort(reason="busy")
         ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
         return self.async_abort(reason="already_fixed")
