@@ -15,8 +15,8 @@ dev = [
     "mypy>=1.10.0",
 ]
 ha-test = [
-    "homeassistant==2026.2.3",
-    "pytest-homeassistant-custom-component==0.13.316",
+    "homeassistant==2026.10.4",
+    "pytest-homeassistant-custom-component==0.13.375",
 ]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,15 @@
+{
+  "domain": "restart_hooks",
+  "name": "Restart Hooks",
+  "after_dependencies": ["hassio", "script"],
+  "codeowners": ["@asucrews"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/asucrews/hass-restart-hooks",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/asucrews/hass-restart-hooks/issues",
+  "loggers": ["custom_components.restart_hooks"],
+  "requirements": [],
+  "version": "0.1.0"
+}

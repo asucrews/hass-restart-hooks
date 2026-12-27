@@ -1,0 +1,43 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Restart Hooks",
+        "description": "Run scripts before every shutdown or restart and after every startup. Pick the scripts and timeouts in Options afterwards."
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Restart Hooks Options",
+        "description": "Hooks run in order. Pre-restart hooks share 15 s of the shutdown window; a hook that overruns its timeout is cancelled and recorded.",
+        "data": {
+          "pre_scripts": "Pre-restart scripts",
+          "post_scripts": "Post-startup scripts",
+          "pre_hook_timeout": "Timeout per pre-restart hook (seconds)",
+          "pre_total_timeout": "Total budget for all pre-restart hooks (seconds)",
+          "post_hook_timeout": "Timeout per post-startup hook (seconds)"
+        },
+        "data_description": {
+          "pre_scripts": "Scripts to run before shutdown, in order",
+          "post_scripts": "Scripts to run after startup, in order"
+        }
+      }
+    }
+  },
+  "issues": {
+    "pre_hook_failed": {
+      "title": "Pre-restart hook failed",
+      "description": "The pre-restart script {script} failed ({error}) during the shutdown at {when}. The restart still happened. Fix the script; the issue clears after its next successful run."
+    },
+    "post_hook_failed": {
+      "title": "Post-startup hook failed",
+      "description": "The post-startup script {script} failed ({error}) at {when}. Fix the script; the issue clears after its next successful run."
+    },
+    "unclean_shutdown": {
+      "title": "Previous shutdown was unclean",
+      "description": "Home Assistant restarted after an unclean shutdown (crash, power loss, or the container was killed) around {when}. Pre-restart hooks may not have completed. You can dismiss this issue."
+    }
+  }
+}
