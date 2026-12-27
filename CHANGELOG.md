@@ -5,6 +5,7 @@
 Docs only.
 
 - README hook examples use `action:` instead of `service:`.
+- Reworded the failure log line ("failing", not "still failing", which overstated first failures).
 
 ## 0.1.0 (2026-12-27)
 

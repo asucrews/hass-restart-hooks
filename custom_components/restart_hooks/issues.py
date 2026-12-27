@@ -158,7 +158,7 @@ def raise_outstanding_issues(
         entity_id = str(item.get("script", "unknown"))
         error = str(item.get("error", "unknown error"))
         LOG.warning(
-            "Restart Hooks %s hook %s still failing (%s); raising Repairs issue",
+            "Restart Hooks %s hook %s failing (%s); raising Repairs issue",
             hook,
             entity_id,
             error,
