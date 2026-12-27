@@ -35,6 +35,9 @@ JOB_CLEANUP_WAIT: Final = 1.0
 HOOK_TURN_OFF_WAIT: Final = 2.0
 # Bounded wait when cancelling a running startup task at shutdown or removal.
 STARTUP_CANCEL_WAIT: Final = 1.0
+# Bounded wait on removal for in-flight Store writes to finish (including the
+# executor write), so the unlink after it cannot be undone by a late write.
+SAVE_DRAIN_TIMEOUT: Final = 10.0
 # After STARTED, retry the Supervisor boot time this long before computing
 # the restart reason (N4); post hooks wait for it.
 BOOT_RETRY_TIMEOUT: Final = 30.0

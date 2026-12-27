@@ -49,7 +49,6 @@ from .runner import (
     STATUS_NO_CONFIRMATION,
     STATUS_TIMEOUT,
     async_run_hooks,
-    hook_script_gone,
 )
 from .store import ShutdownMarker
 
@@ -201,9 +200,9 @@ async def async_handle_startup(
 
 def _shutdown_started(hass: HomeAssistant) -> bool:
     """Return True once this session's Stage 1 shutdown job has begun (B1)."""
-    from . import _SESSION_SHUTDOWN_FUTURE, _session
+    from . import _owner
 
-    return _session(hass).get(_SESSION_SHUTDOWN_FUTURE) is not None
+    return _owner(hass).shutdown_future is not None
 
 
 async def _async_run_startup(
@@ -220,8 +219,12 @@ async def _async_run_startup(
     from . import (
         _SESSION_EVENT_FIRED,
         _SESSION_POST_DONE,
+        _dispatch_gate,
+        _dispatch_on_skip,
+        _owner,
         _session,
         _shutdown_marker,
+        _store_save,
         _timeout_option,
     )
     from .runner import _async_turn_off_hook, _resolve_hook
@@ -246,7 +249,9 @@ async def _async_run_startup(
         data.reason = reason
         data.clean = clean
     if not hass.is_stopping:
-        await data.store.async_save(
+        await _store_save(
+            hass,
+            data.store,
             _shutdown_marker(
                 PHASE_RUNNING,
                 dt_util.utcnow(),
@@ -254,7 +259,7 @@ async def _async_run_startup(
                 data.post_results,
                 data.outstanding,
                 boot_timestamp,
-            )
+            ),
         )
 
     # D16: drop failures for hooks that are no longer configured or whose
@@ -295,18 +300,13 @@ async def _async_run_startup(
     )
     # B4: only hooks that have not completed this session run. An empty post
     # list keeps the loaded runtime results instead of clearing them (N6).
-    # Hooks whose script is gone (deleted or disabled, F2) are skipped:
-    # they stay cleared instead of raising fresh failures.
+    # Gone or disabled hooks stay in the pending list: the dispatch gate
+    # checks each hook immediately before it runs, so a mid-run deletion or
+    # disable is still caught (P3); skips drop the failure instead of
+    # recording.
     session.setdefault(_SESSION_POST_DONE, [])
     done_refs = set(session[_SESSION_POST_DONE])
-    pending: list[str] = []
-    for ref in post_refs:
-        if ref in done_refs:
-            continue
-        if hook_script_gone(hass, ref):
-            LOG.info("Restart Hooks: skipping removed post hook %s", ref)
-            continue
-        pending.append(ref)
+    pending: list[str] = [ref for ref in post_refs if ref not in done_refs]
     if pending and not done_refs:
         # Fresh run: drop the previous session's results first.
         data.post_results = []
@@ -326,10 +326,10 @@ async def _async_run_startup(
     def _save_progress() -> None:
         if hass.is_stopping or _shutdown_started(hass):
             return
-        if data.removed:
+        if _owner(hass).removed:
             return
         save_task = hass.async_create_task(
-            _save_running_marker(data, boot_timestamp)
+            _save_running_marker(hass, data, boot_timestamp)
         )
         # Tracked so unload/removal cancels and drains pending saves: a
         # delayed save must never recreate a deleted marker (F4).
@@ -368,6 +368,8 @@ async def _async_run_startup(
             progress=_progress,
             abort=lambda: hass.is_stopping or _shutdown_started(hass),
             cleanup_state=cleanup_state,
+            gate=_dispatch_gate(hass, entry.entry_id),
+            on_skip=_dispatch_on_skip(hass, data, "post"),
         )
     except asyncio.CancelledError:
         if current is not None:
@@ -413,7 +415,9 @@ async def _async_run_startup(
     marker = await data.store.async_load()
     pre_results = data.pre_results or (marker.pre_results if marker else [])
     post_results = data.post_results or (marker.post_results if marker else [])
-    await data.store.async_save(
+    await _store_save(
+        hass,
+        data.store,
         ShutdownMarker(
             phase=PHASE_RUNNING,
             at=dt_util.utcnow().isoformat(),
@@ -422,41 +426,51 @@ async def _async_run_startup(
             pre_results=[dict(result) for result in pre_results],
             post_results=[dict(result) for result in post_results],
             outstanding=dict(data.outstanding),
-        )
+        ),
     )
     return True
 
 
 async def _save_running_marker(
+    hass: HomeAssistant,
     data: RestartHooksData,
     boot_timestamp: str | None,
 ) -> None:
     """Persist the running marker with the latest results (B5).
 
     Called after each completed post hook so a crash mid-run keeps earlier
-    failures. Best effort: failures are logged, never raised. Bails out
-    when the entry was removed: a delayed save must never recreate a
-    deleted marker (F4).
+    failures. Routed through the tracked save protocol: removal drains or
+    self-cleans in-flight writes, and a delayed save never recreates a
+    deleted marker (F4). Best effort: failures are logged, never raised.
     """
-    if data.removed:
+    from . import _owner, _store_save
+
+    if _owner(hass).removed:
         return
     try:
         marker = await data.store.async_load()
-        pre_results = data.pre_results or (marker.pre_results if marker else [])
-        post_results = data.post_results or (marker.post_results if marker else [])
-        await data.store.async_save(
-            ShutdownMarker(
-                phase=PHASE_RUNNING,
-                at=dt_util.utcnow().isoformat(),
-                version=HA_VERSION,
-                boot_timestamp=boot_timestamp,
-                pre_results=[dict(result) for result in pre_results],
-                post_results=[dict(result) for result in post_results],
-                outstanding=dict(data.outstanding),
-            )
-        )
+    except asyncio.CancelledError:
+        raise
     except Exception:  # noqa: BLE001 - best effort persistence
-        LOG.exception("Restart Hooks: could not save the running marker")
+        LOG.exception("Restart Hooks: could not load the running marker")
+        return
+    if _owner(hass).removed:
+        return
+    pre_results = data.pre_results or (marker.pre_results if marker else [])
+    post_results = data.post_results or (marker.post_results if marker else [])
+    await _store_save(
+        hass,
+        data.store,
+        ShutdownMarker(
+            phase=PHASE_RUNNING,
+            at=dt_util.utcnow().isoformat(),
+            version=HA_VERSION,
+            boot_timestamp=boot_timestamp,
+            pre_results=[dict(result) for result in pre_results],
+            post_results=[dict(result) for result in post_results],
+            outstanding=dict(data.outstanding),
+        ),
+    )
 
 
 async def _startup_wrapper(
