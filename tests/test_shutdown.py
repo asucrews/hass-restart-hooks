@@ -400,7 +400,9 @@ async def test_real_stop_bounded_by_shutdown_budget(
     await hass.async_stop()
     elapsed = time.monotonic() - start
     assert elapsed >= 13, f"budget wait skipped? stopped in {elapsed:.1f} s"
-    assert elapsed < 16, f"STOP took {elapsed:.1f} s, budget overrun"
+    assert elapsed < STOP_CAP_SECONDS + STOP_SCHEDULING_TOLERANCE, (
+        f"STOP took {elapsed:.1f} s, budget overrun"
+    )
     stored = hass_storage["restart_hooks"]["data"]
     assert stored["phase"] == "clean"
     assert stored["pre_results"] == [
@@ -439,7 +441,9 @@ async def test_shutdown_job_ignores_slow_store(
         await _async_shutdown_job(hass, entry)
     elapsed = time.monotonic() - start
     assert elapsed >= 13, f"budget wait skipped? returned in {elapsed:.1f} s"
-    assert elapsed < 15.5, f"job took {elapsed:.1f} s, budget overrun"
+    assert elapsed < STOP_CAP_SECONDS + STOP_SCHEDULING_TOLERANCE, (
+        f"job took {elapsed:.1f} s, budget overrun"
+    )
     assert entry.runtime_data.pre_results == [
         {
             "script": "script.probe_slow",
