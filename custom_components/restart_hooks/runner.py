@@ -133,6 +133,38 @@ async def async_run_hooks(
     return results
 
 
+async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
+    """Raw keys of the ``script:`` config section, or None when uncertain.
+
+    Positive proof for deletion (D16): only a cleanly loaded config whose
+    ``script:`` section lacks the key proves a script is gone. Returns None
+    when the config cannot be read (missing file, parse error, loader
+    failure) or the section is not a mapping — callers must treat the
+    script as transient then, never deleted. Uses HA's own loader
+    (``conf_util.async_hass_config_yaml``), which resolves ``!include`` and
+    merges packages; the script integration only reads the exact ``script``
+    key, so split ``script <label>`` keys cannot create scripts and are
+    ignored. The loader offloads to the executor, so this never blocks the
+    loop — but never call it from the shutdown pre-hook job (Stage 1 time
+    budget): at shutdown a missing service is skip-and-keep without proof.
+    """
+    from homeassistant import config as hass_config
+
+    try:
+        conf = await hass_config.async_hass_config_yaml(hass)
+    except Exception:  # noqa: BLE001 - any loader failure means uncertain
+        LOG.debug("Restart Hooks: could not read script config keys")
+        return None
+    if not isinstance(conf, dict):
+        return None
+    section = conf.get("script")
+    if section is None:
+        return set()
+    if not isinstance(section, dict):
+        return None
+    return {str(key) for key in section}
+
+
 def _resolve_hook(hass: HomeAssistant, ref: str) -> tuple[str, str, str | None]:
     """Resolve a configured hook ref to (domain, service, entity_id).
 
@@ -165,7 +197,9 @@ def _last_triggered(hass: HomeAssistant, entity_id: str) -> Any:
     return state.attributes.get("last_triggered")
 
 
-def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
+def classify_hook_ref(
+    hass: HomeAssistant, ref: str, script_keys: set[str] | None = None
+) -> str:
     """Classify a configured hook ref: ``"ok"``, ``"deleted"`` or ``"disabled"``.
 
     Deletion and disablement are decided by the entity registry: entry gone
@@ -174,15 +208,15 @@ def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
     uses — so the two cannot disagree: the service name is the entry's
     ``unique_id`` (the script key) whenever present, falling back to the
     entity object id only when there is no ``unique_id``. A missing service
-    with a live, enabled registry entry is otherwise transient — a rename or
-    load gap (R4) — and the hook stays ``"ok"`` so the failure is kept, not
-    pruned. The exception is the restored placeholder: a restored
-    ``unavailable`` state with no service for that ``unique_id`` means the
-    script is gone for good — a YAML deletion (F2), or a rename whose key
-    was then replaced by another script that now owns the entity name (P2).
-    A transient gap never leaves a restored state behind, so it still keeps
-    the failure. Dispatching a transient hook records an error and keeps the
-    failure; only a later success clears it.
+    with a live, enabled registry entry is transient — a rename or load gap
+    (R4), an invalid script body, an unreadable config — and the hook stays
+    ``"ok"`` so the failure is kept, not pruned. Only positive proof
+    deletes: ``script_keys`` (raw ``script:`` keys from
+    :func:`_async_script_config_keys`) is not None and the entry's
+    ``unique_id`` is absent from it. Dispatching a transient hook records an
+    error and keeps the failure; only a later success clears it. At shutdown
+    no keys are passed, so a missing service is always skip-and-keep there:
+    no pruning, no config read.
     """
     registry = er.async_get(hass)
     entity_id = er.async_resolve_entity_id(registry, ref)
@@ -201,30 +235,36 @@ def classify_hook_ref(hass: HomeAssistant, ref: str) -> str:
         return "deleted"
     if service and hass.services.has_service(domain, service):
         return "ok"
-    state = hass.states.get(entry.entity_id)
     if (
-        state is not None
-        and state.state == "unavailable"
-        and bool(state.attributes.get("restored"))
+        script_keys is not None
+        and entry.unique_id
+        and entry.unique_id not in script_keys
     ):
-        # The script is gone for good: a restored placeholder with no
-        # service for this unique_id is never re-registered (F2, P2).
+        # Positive proof the script is gone: the raw config loaded cleanly
+        # and the key is absent. An invalid-but-present key, an unreadable
+        # config, or any uncertainty keeps the failure instead.
         return "deleted"
     return "ok"
 
 
-def hook_script_gone(hass: HomeAssistant, ref: str) -> bool:
+def hook_script_gone(
+    hass: HomeAssistant, ref: str, script_keys: set[str] | None = None
+) -> bool:
     """Return True when a configured hook ref no longer names a live script.
 
-    Deleted (D16) and disabled (D18) hooks are pruned from the outstanding
-    map, skipped in both dispatches, and never raise: only scripts that
-    still exist can fail. See :func:`classify_hook_ref`.
+    Deleted (D16, only with positive config proof) and disabled (D18) hooks
+    are pruned from the outstanding map, skipped in both dispatches, and
+    never raise: only scripts that still exist can fail.
+    See :func:`classify_hook_ref`.
     """
-    return classify_hook_ref(hass, ref) != "ok"
+    return classify_hook_ref(hass, ref, script_keys) != "ok"
 
 
 async def check_hook_dispatch(
-    hass: HomeAssistant, entry_id: str, ref: str
+    hass: HomeAssistant,
+    entry_id: str,
+    ref: str,
+    script_keys: set[str] | None = None,
 ) -> str:
     """Gate one hook invocation: ``"ok"``, or why it must not run (S1/R1).
 
@@ -235,7 +275,9 @@ async def check_hook_dispatch(
     hook (R1). Usable means loaded or still setting up — the startup task
     runs during its own entry's setup, and Stage 1 shutdown jobs run while
     entries are loaded. Disabled entries stay blocked through a reload's
-    setup via ``disabled_by``.
+    setup via ``disabled_by``. ``script_keys`` carries the raw config proof
+    for deletion; the shutdown job never passes it, so a missing service is
+    always skip-and-keep there: no pruning, no config read.
     """
     from . import _owner
 
@@ -253,7 +295,7 @@ async def check_hook_dispatch(
             ConfigEntryState.SETUP_IN_PROGRESS,
         ):
             return "unloaded"
-        return classify_hook_ref(hass, ref)
+        return classify_hook_ref(hass, ref, script_keys)
 
 
 async def _async_turn_off_hook(

@@ -184,19 +184,23 @@ def prune_outstanding(
     outstanding: dict[str, dict[str, Any]],
     pre_refs: list[str],
     post_refs: list[str],
+    script_keys: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Drop outstanding failures for hooks that are gone (D16, D18).
 
     A failure is kept only while its hook is still configured (in this
-    startup's pre/post refs) and its script still exists (registry entry
-    plus script service; a disabled script counts as gone too). Pruned
-    failures have their Repairs issue deleted; they are not re-raised.
+    startup's pre/post refs) and its script still exists. Deletion needs
+    positive config proof (``script_keys`` from
+    :func:`runner._async_script_config_keys`): a missing service with a
+    live entry is transient without it. A disabled script counts as gone
+    too. Pruned failures have their Repairs issue deleted; they are not
+    re-raised.
     """
     kept: dict[str, dict[str, Any]] = {}
     for key, item in outstanding.items():
         hook, _, ref = key.partition(":")
         configured = pre_refs if hook == "pre" else post_refs if hook == "post" else []
-        if ref in configured and not hook_script_gone(hass, ref):
+        if ref in configured and not hook_script_gone(hass, ref, script_keys):
             kept[key] = item
             continue
         LOG.info(

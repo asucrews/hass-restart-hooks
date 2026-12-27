@@ -560,11 +560,18 @@ async def _store_save(
     await asyncio.shield(write_task)
 
 
-def _dispatch_gate(hass: HomeAssistant, entry_id: str) -> Callable[[str], Any]:
-    """Return the per-hook dispatch gate for one entry's run (S1/S2)."""
+def _dispatch_gate(
+    hass: HomeAssistant, entry_id: str, script_keys: set[str] | None = None
+) -> Callable[[str], Any]:
+    """Return the per-hook dispatch gate for one entry's run (S1/S2).
+
+    ``script_keys`` is passed only by the startup post-hook pass (one config
+    read for the pass). The shutdown pre-hook job never passes it: a missing
+    service is skip-and-keep there, with no pruning and no config read.
+    """
 
     async def _gate(ref: str) -> str:
-        return await check_hook_dispatch(hass, entry_id, ref)
+        return await check_hook_dispatch(hass, entry_id, ref, script_keys)
 
     return _gate
 

@@ -113,7 +113,10 @@ Status: in development, not yet released. See
   open. Failures for hooks that are no longer configured, or whose script no
   longer exists — deleted scripts and disabled ones alike — are dropped
   instead of re-raised, and such hooks are skipped in both dispatches (logged,
-  never run). The Store also persists
+  never run). Only a genuinely deleted script counts: its key must be absent
+  from a cleanly loaded raw configuration. A hook script that is broken or
+  missing — an invalid body, an unreadable config, anything uncertain — keeps
+  warning until it is fixed, deleted, or removed from the hook list. The Store also persists
   after each completed post hook. Post-hook failures raise their issue as
   soon as that hook ends. Plus one persistent issue after an unclean shutdown,
   which you dismiss.

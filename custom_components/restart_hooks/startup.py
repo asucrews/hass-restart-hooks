@@ -227,7 +227,11 @@ async def _async_run_startup(
         _store_save,
         _timeout_option,
     )
-    from .runner import _async_turn_off_hook, _resolve_hook
+    from .runner import (
+        _async_script_config_keys,
+        _async_turn_off_hook,
+        _resolve_hook,
+    )
 
     session = _session(hass)
     options = dict(entry.options)
@@ -267,7 +271,14 @@ async def _async_run_startup(
     # issue registry is not persistent, so the Store map is the source of
     # truth; pre-hook failures from the shutdown that just happened are
     # already in data.outstanding (reconciled by the shutdown job).
-    data.outstanding = prune_outstanding(hass, data.outstanding, pre_refs, post_refs)
+    # Deletion needs positive config proof: one raw config read for this
+    # pass (a missing key with a clean load proves the script is gone; an
+    # invalid-but-present key, an unreadable config, or any uncertainty
+    # keeps the failure).
+    script_keys = await _async_script_config_keys(hass)
+    data.outstanding = prune_outstanding(
+        hass, data.outstanding, pre_refs, post_refs, script_keys
+    )
     raise_outstanding_issues(hass, data.outstanding)
     # B6: remove entity-id-based leftovers (renames now report under the
     # stable registry id).
@@ -314,6 +325,10 @@ async def _async_run_startup(
     # F1: one cleanup owner per attempt; shared with run_one_hook (see the
     # cancellation handler below).
     cleanup_state: dict[str, str] = {}
+    # One raw config read for the post-dispatch pass: the per-hook gate
+    # re-checks each hook immediately before it runs, but all checks in
+    # this pass share these keys.
+    post_keys = await _async_script_config_keys(hass)
 
     def _started(ref: str) -> None:
         nonlocal current
@@ -368,7 +383,7 @@ async def _async_run_startup(
             progress=_progress,
             abort=lambda: hass.is_stopping or _shutdown_started(hass),
             cleanup_state=cleanup_state,
-            gate=_dispatch_gate(hass, entry.entry_id),
+            gate=_dispatch_gate(hass, entry.entry_id, post_keys),
             on_skip=_dispatch_on_skip(hass, data, "post"),
         )
     except asyncio.CancelledError:
