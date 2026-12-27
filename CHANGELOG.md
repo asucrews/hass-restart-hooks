@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+New user-visible action: every hook-failure Repairs warning is now
+fixable. Confirming the fix removes that hook's stored failure (it comes
+back only if the hook fails again); an already-cleared failure aborts the
+flow instead. The config key read also runs fully off the event loop now
+— only the package merge stays on it, because it awaits integration
+loading.
+
 ## 0.1.1 (unreleased)
 
 Docs plus one log-message wording change; no behavior change.
