@@ -469,6 +469,13 @@ async def test_setup_after_started_runs_startup_exactly_once(
     assert POST_EVENTS == []
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+    # The startup sequence runs as a background task: block_till_done does
+    # not wait it out (it suspends on the executor config read among other
+    # things), so await it directly before asserting on its effects.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
     assert len(POST_EVENTS) == 1
     assert entry.runtime_data.post_results == [
         {"script": "script.probe_post", "status": "ok"}
@@ -507,6 +514,12 @@ async def test_pre_failure_flows_from_shutdown_to_next_startup(
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    # Same background-task wait as above: the re-raise happens in the
+    # startup task, which block_till_done alone does not wait out.
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
     await hass.async_block_till_done()
     assert entry.runtime_data.reason != "first_start"
     issue = ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}"))
