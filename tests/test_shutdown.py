@@ -13,6 +13,8 @@ import pytest
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import (
     EVENT_HOMEASSISTANT_FINAL_WRITE,
+    EVENT_HOMEASSISTANT_STARTED,
+    CoreState,
     Event,
     HomeAssistant,
     callback,
@@ -24,6 +26,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.restart_hooks import _async_shutdown_job, _timeout_option
 from custom_components.restart_hooks.const import (
     CONF_POST_HOOK_TIMEOUT,
+    CONF_POST_SCRIPTS,
     CONF_PRE_HOOK_TIMEOUT,
     CONF_PRE_SCRIPTS,
     CONF_PRE_TOTAL_TIMEOUT,
@@ -31,12 +34,18 @@ from custom_components.restart_hooks.const import (
     DEFAULT_PRE_HOOK_TIMEOUT,
     DEFAULT_PRE_TOTAL_TIMEOUT,
     DOMAIN,
+    EVENT_RESTART_HOOKS_STARTED,
     MAX_PRE_HOOK_TIMEOUT,
     MAX_PRE_TOTAL_TIMEOUT,
     PHASE_CLEAN,
     PHASE_RUNNING,
 )
 from custom_components.restart_hooks.store import RestartHooksStore
+
+CONFIRM_TAIL = [
+    {"variables": {"hook_result": {"ok": True}}},
+    {"stop": "done", "response_variable": "hook_result"},
+]
 
 
 async def _setup_entry(
@@ -470,6 +479,234 @@ async def test_shutdown_during_setup_skips_pre_hooks(
         await _async_shutdown_job(hass, entry)
     assert "before setup finished" in caplog.text
     assert entry.runtime_data.pre_results == []
+
+
+async def test_shutdown_before_started_runs_no_startup_work(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+) -> None:
+    """B1: a shutdown that begins before STARTED runs no startup work.
+
+    The Stage 1 job sets the integration's own shutdown flag before any
+    await; the pending startup sequence sees it and returns before the event
+    and before any post hook, while the pre hooks still run. The shutdown
+    job is called directly (no real stop, so ``is_stopping`` is never set)
+    to prove the integration's own flag is what stops the startup work.
+    """
+    events: list[Any] = []
+    started: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data.get("n"))
+
+    hass.bus.async_listen("probe_ev", _record)
+    hass.bus.async_listen(EVENT_RESTART_HOOKS_STARTED, started.append)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "probe_pre": {
+                    "sequence": [
+                        {"delay": {"milliseconds": 400}},
+                        {"event": "probe_ev", "event_data": {"n": "pre_ran"}},
+                        *CONFIRM_TAIL,
+                    ]
+                },
+                "probe_post": {
+                    "sequence": [
+                        {"event": "probe_ev", "event_data": {"n": "post_ran"}},
+                        *CONFIRM_TAIL,
+                    ]
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+    async def slow_boot(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.sleep(0.5)
+        return None
+
+    hass.set_state(CoreState.starting)
+    with patch(
+        "custom_components.restart_hooks.startup._async_boot_timestamp_ready",
+        side_effect=slow_boot,
+    ):
+        entry = await _setup_entry(
+            hass,
+            {
+                CONF_PRE_SCRIPTS: ["script.probe_pre"],
+                CONF_POST_SCRIPTS: ["script.probe_post"],
+            },
+        )
+        # The shutdown starts before STARTED; STARTED then fires while the
+        # pre hook is still running (the B1 order: post ran at 0.056 s while
+        # the pre hook ran 0.003-0.355 s). The integration's own shutdown
+        # flag must stop the late startup work; is_stopping is never set
+        # here, so only that flag can do it.
+        job = hass.async_create_task(_async_shutdown_job(hass, entry))
+        await asyncio.sleep(0.1)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+        await job
+        await hass.async_block_till_done()
+        # Final write still happens; the startup work must stay silent.
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+        await hass.async_block_till_done()
+        # Without the shutdown flag (the bug) the late startup task finishes
+        # its boot wait here and runs the post hook plus the started event.
+        await asyncio.sleep(1.0)
+        await hass.async_block_till_done()
+    assert events == ["pre_ran"]
+    assert started == []
+    stored = hass_storage["restart_hooks"]["data"]
+    assert stored["phase"] == "clean"
+    assert stored["pre_results"] == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]
+    assert stored["post_results"] == []
+    assert entry.runtime_data.post_results == []
+
+
+async def test_second_stop_awaits_first_jobs_run(
+    hass: HomeAssistant,
+) -> None:
+    """B2: a second stop during a pre hook awaits the first job's run.
+
+    The second shutdown job shares the first job's bounded run instead of
+    starting its own or cutting it: both hooks run once and neither is cut.
+    """
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data.get("n"))
+
+    hass.bus.async_listen("probe_ev", _record)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "probe_first": {
+                    "sequence": [
+                        {"delay": {"milliseconds": 600}},
+                        {"event": "probe_ev", "event_data": {"n": "first"}},
+                        *CONFIRM_TAIL,
+                    ]
+                },
+                "probe_later": {
+                    "sequence": [
+                        {"event": "probe_ev", "event_data": {"n": "later"}},
+                        *CONFIRM_TAIL,
+                    ]
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.probe_first", "script.probe_later"],
+        },
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+    start = time.monotonic()
+    first_stop = hass.async_create_task(hass.async_stop())
+    await asyncio.sleep(0.1)
+    await hass.async_stop()
+    await first_stop
+    elapsed = time.monotonic() - start
+    # The second stop waited for the ~0.6 s run instead of cutting it.
+    assert elapsed >= 0.6, f"second stop did not await the run ({elapsed:.2f} s)"
+    assert elapsed < 14, f"run exceeded the budget ({elapsed:.2f} s)"
+    assert events == ["first", "later"]
+
+
+async def test_cancelled_stop_does_not_disarm_later_shutdowns(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+) -> None:
+    """N1: cancelling a stop clears the guard; the next stop runs fully."""
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data.get("n"))
+
+    hass.bus.async_listen("pre_ran", _record)
+    entry = await _setup_entry(
+        hass,
+        {
+            CONF_PRE_SCRIPTS: ["script.probe_slow"],
+            CONF_PRE_HOOK_TIMEOUT: 60,
+            CONF_PRE_TOTAL_TIMEOUT: 60,
+        },
+    )
+    job = hass.async_create_task(_async_shutdown_job(hass, entry))
+    await asyncio.sleep(0.05)
+    job.cancel()
+    with suppress(asyncio.CancelledError):
+        await job
+    assert job.cancelled()
+    # The guard is cleared: a later shutdown runs the hooks and saves clean.
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_PRE_SCRIPTS: ["script.probe_pre"]}
+    )
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    assert events == [1]
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    stored = hass_storage["restart_hooks"]["data"]
+    assert stored["phase"] == "clean"
+    assert stored["pre_results"] == [
+        {"script": "script.probe_pre", "status": "ok"}
+    ]
+
+
+async def test_cancelled_future_in_session_starts_fresh_run(
+    hass: HomeAssistant,
+) -> None:
+    """A leftover cancelled shutdown future does not disarm the next stop."""
+    events: list[Any] = []
+
+    @callback
+    def _record(event: Event) -> None:
+        events.append(event.data.get("n"))
+
+    hass.bus.async_listen("probe_ev", _record)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "probe_pre": {
+                    "sequence": [
+                        {"event": "probe_ev", "event_data": {"n": "pre_ran"}},
+                        *CONFIRM_TAIL,
+                    ]
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={}, options={CONF_PRE_SCRIPTS: ["script.probe_pre"]}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    stale: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    stale.cancel()
+    hass.data[DOMAIN]["shutdown_future"] = stale
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    assert events == ["pre_ran"]
 
 
 async def test_renamed_script_hook_still_confirms(

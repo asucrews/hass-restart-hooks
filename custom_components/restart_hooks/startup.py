@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import __version__ as HA_VERSION
@@ -23,6 +24,7 @@ from .const import (
     BOOT_RETRY_TIMEOUT,
     CONF_POST_HOOK_TIMEOUT,
     CONF_POST_SCRIPTS,
+    CONF_PRE_SCRIPTS,
     DEFAULT_POST_HOOK_TIMEOUT,
     EVENT_RESTART_HOOKS_STARTED,
     PHASE_CLEAN,
@@ -36,12 +38,14 @@ from .const import (
     REASON_UNCLEAN,
 )
 from .issues import (
+    prune_outstanding,
     raise_hook_issues,
     raise_outstanding_issues,
     raise_unclean_issue,
     reconcile_outstanding,
+    sweep_stale_hook_issues,
 )
-from .runner import async_run_hooks
+from .runner import STATUS_NO_CONFIRMATION, async_run_hooks
 from .store import ShutdownMarker
 
 if TYPE_CHECKING:
@@ -107,7 +111,8 @@ def determine_reason(
             marker.phase,
         )
         return REASON_UNCLEAN, False
-    if marker.version != current_version:
+    if marker.version is not None and marker.version != current_version:
+        # A missing version (v1 markers) cannot prove an update happened.
         return REASON_CORE_UPDATE, True
     if marker.boot_timestamp is None or current_boot is None:
         return REASON_RESTART_OR_REBOOT, True
@@ -164,42 +169,68 @@ async def async_handle_startup(
     """Finish startup: finalize the reason, fire the event, run post hooks.
 
     Runs once per HA session; entry reloads reuse the recorded outcome. Runs
-    as an entry background task so unload and removal cancel it. Never raises
-    except CancelledError; failures are logged and the task is cleared.
+    as an entry background task so unload and removal cancel it (B4: a reload
+    that interrupts the sequence reschedules the unfinished work exactly
+    once instead of losing it). Never raises except CancelledError; failures
+    are logged and the task ref is cleared only if it is still ours.
     """
     from . import _SESSION_STARTUP_DONE, _session
 
     session = _session(hass)
     if session.get(_SESSION_STARTUP_DONE):
         return
-    session[_SESSION_STARTUP_DONE] = True
 
     data = entry.runtime_data
+    self_task = asyncio.current_task()
     try:
-        await _async_run_startup(hass, entry, data)
+        if await _async_run_startup(hass, entry, data):
+            session[_SESSION_STARTUP_DONE] = True
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 - the background task must end cleanly
         LOG.exception("Restart Hooks: startup sequence failed")
     finally:
-        data.startup_task = None
+        if data.startup_task is self_task:
+            data.startup_task = None
+
+
+def _shutdown_started(hass: HomeAssistant) -> bool:
+    """Return True once this session's Stage 1 shutdown job has begun (B1)."""
+    from . import _SESSION_SHUTDOWN_FUTURE, _session
+
+    return _session(hass).get(_SESSION_SHUTDOWN_FUTURE) is not None
 
 
 async def _async_run_startup(
     hass: HomeAssistant,
     entry: RestartHooksConfigEntry,
     data: RestartHooksData,
-) -> None:
-    """Run the startup sequence. Stops early once a shutdown starts (C3)."""
-    from . import _shutdown_marker, _timeout_option
+) -> bool:
+    """Run the startup sequence. Returns True only if it ran to the end.
 
+    Stops early once a shutdown starts (C3/B1). Hooks that already completed
+    this session (tracked in the session record) are not re-run, so a reload
+    that interrupts the sequence reschedules only the unfinished work (B4).
+    """
+    from . import (
+        _SESSION_EVENT_FIRED,
+        _SESSION_POST_DONE,
+        _session,
+        _shutdown_marker,
+        _timeout_option,
+    )
+    from .runner import _async_turn_off_hook, _resolve_hook
+
+    session = _session(hass)
     options = dict(entry.options)
+    pre_refs: list[str] = [str(ref) for ref in options.get(CONF_PRE_SCRIPTS, [])]
+    post_refs: list[str] = [str(ref) for ref in options.get(CONF_POST_SCRIPTS, [])]
 
     # The Supervisor may not have reported the host info yet at setup time;
     # retry now that startup has completed (post hooks wait for this).
     boot_timestamp = await _async_boot_timestamp_ready(hass)
-    if hass.is_stopping:
-        return
+    if hass.is_stopping or _shutdown_started(hass):
+        return False
     reason, clean = determine_reason(data.marker, HA_VERSION, boot_timestamp)
     if (reason, clean) != (data.reason, data.clean):
         LOG.info(
@@ -221,11 +252,16 @@ async def _async_run_startup(
             )
         )
 
-    # D14: re-raise every outstanding failure. The issue registry is not
-    # persistent, so the Store map is the source of truth; pre-hook failures
-    # from the shutdown that just happened are already in data.outstanding
-    # (reconciled by the shutdown job).
+    # D16: drop failures for hooks that are no longer configured or whose
+    # script no longer exists, then re-raise whatever is still open. The
+    # issue registry is not persistent, so the Store map is the source of
+    # truth; pre-hook failures from the shutdown that just happened are
+    # already in data.outstanding (reconciled by the shutdown job).
+    data.outstanding = prune_outstanding(hass, data.outstanding, pre_refs, post_refs)
     raise_outstanding_issues(hass, data.outstanding)
+    # B6: remove entity-id-based leftovers (renames now report under the
+    # stable registry id).
+    sweep_stale_hook_issues(hass, data.outstanding)
     if reason == REASON_UNCLEAN and data.marker is not None:
         # No marker means first install, not a crash: no issue.
         marker_at = data.marker.at
@@ -237,52 +273,106 @@ async def _async_run_startup(
 
     _refresh_entities()
 
-    if hass.is_stopping:
-        return
-    event_data = hook_variables(data)
-    hass.bus.async_fire(EVENT_RESTART_HOOKS_STARTED, event_data)
-    LOG.info(
-        "Restart Hooks: previous shutdown clean=%s, reason=%s", clean, reason
-    )
+    if hass.is_stopping or _shutdown_started(hass):
+        return False
+    if not session.get(_SESSION_EVENT_FIRED):
+        event_data = hook_variables(data)
+        hass.bus.async_fire(EVENT_RESTART_HOOKS_STARTED, event_data)
+        session[_SESSION_EVENT_FIRED] = True
+        LOG.info(
+            "Restart Hooks: previous shutdown clean=%s, reason=%s", clean, reason
+        )
+    else:
+        event_data = hook_variables(data)
 
-    post_scripts: list[str] = [str(ref) for ref in options.get(CONF_POST_SCRIPTS, [])]
     post_timeout = _timeout_option(
         options, CONF_POST_HOOK_TIMEOUT, DEFAULT_POST_HOOK_TIMEOUT
     )
-    current_ref: str | None = None
+    # B4: only hooks that have not completed this session run. An empty post
+    # list keeps the loaded runtime results instead of clearing them (N6).
+    session.setdefault(_SESSION_POST_DONE, [])
+    done_refs = set(session[_SESSION_POST_DONE])
+    pending = [ref for ref in post_refs if ref not in done_refs]
+    if pending and not done_refs:
+        # Fresh run: drop the previous session's results first.
+        data.post_results = []
+    current: tuple[str, str | None] | None = None
 
     def _started(ref: str) -> None:
-        nonlocal current_ref
-        current_ref = ref
+        nonlocal current
+        try:
+            _, _, entity_id = _resolve_hook(hass, ref)
+        except (ValueError, AttributeError):
+            entity_id = None
+        current = (ref, entity_id)
+
+    def _save_progress() -> None:
+        if hass.is_stopping or _shutdown_started(hass):
+            return
+        hass.async_create_task(_save_running_marker(data, boot_timestamp))
 
     def _progress(result: dict[str, Any]) -> None:
-        nonlocal current_ref
+        nonlocal current
         data.post_results.append(result)
+        ref = current[0] if current is not None else str(result.get("script", ""))
         data.outstanding = reconcile_outstanding(
             data.outstanding,
             "post",
-            [current_ref or str(result.get("script", ""))],
+            [ref],
             [result],
         )
-        current_ref = None
+        done = session.get(_SESSION_POST_DONE)
+        if isinstance(done, list) and ref not in done:
+            done.append(ref)
+        current = None
         # Post-hook failures raise at once, while HA is running (D14).
         raise_hook_issues(
             hass, "post", [result], dt_util.utcnow().isoformat()
         )
+        # B5: persist after each completed hook, so a crash mid-run keeps
+        # earlier failures.
+        _save_progress()
 
-    data.post_results = []
-    await async_run_hooks(
-        hass,
-        post_scripts,
-        per_hook_timeout=post_timeout,
-        variables=event_data,
-        started=_started,
-        progress=_progress,
-        abort=lambda: hass.is_stopping,
-    )
+    try:
+        await async_run_hooks(
+            hass,
+            pending,
+            per_hook_timeout=post_timeout,
+            variables=event_data,
+            started=_started,
+            progress=_progress,
+            abort=lambda: hass.is_stopping or _shutdown_started(hass),
+        )
+    except asyncio.CancelledError:
+        if current is not None:
+            # B5: the startup task was cancelled mid-hook (unload or
+            # shutdown). The hook never confirmed, so it is recorded as
+            # no_confirmation — not silently dropped.
+            ref, entity_id = current
+            cut: dict[str, Any] = {
+                "script": entity_id or ref,
+                "status": STATUS_NO_CONFIRMATION,
+                "error": "interrupted before confirmation",
+            }
+            data.post_results.append(cut)
+            data.outstanding = reconcile_outstanding(
+                data.outstanding, "post", [ref], [cut]
+            )
+            done = session.get(_SESSION_POST_DONE)
+            if isinstance(done, list) and ref not in done:
+                done.append(ref)
+            current = None
+            raise_hook_issues(
+                hass, "post", [cut], dt_util.utcnow().isoformat()
+            )
+            # D17: stop the cut hook's script so it cannot act later.
+            with suppress(asyncio.CancelledError):
+                await _async_turn_off_hook(hass, entity_id)
+            _save_progress()
+        raise
     _refresh_entities()
     if hass.is_stopping:
-        return
+        return False
     # Persist the results so the status survives another restart. An empty
     # post list must not overwrite stored results with [] (N6).
     marker = await data.store.async_load()
@@ -299,6 +389,35 @@ async def _async_run_startup(
             outstanding=dict(data.outstanding),
         )
     )
+    return True
+
+
+async def _save_running_marker(
+    data: RestartHooksData,
+    boot_timestamp: str | None,
+) -> None:
+    """Persist the running marker with the latest results (B5).
+
+    Called after each completed post hook so a crash mid-run keeps earlier
+    failures. Best effort: failures are logged, never raised.
+    """
+    try:
+        marker = await data.store.async_load()
+        pre_results = data.pre_results or (marker.pre_results if marker else [])
+        post_results = data.post_results or (marker.post_results if marker else [])
+        await data.store.async_save(
+            ShutdownMarker(
+                phase=PHASE_RUNNING,
+                at=dt_util.utcnow().isoformat(),
+                version=HA_VERSION,
+                boot_timestamp=boot_timestamp,
+                pre_results=[dict(result) for result in pre_results],
+                post_results=[dict(result) for result in post_results],
+                outstanding=dict(data.outstanding),
+            )
+        )
+    except Exception:  # noqa: BLE001 - best effort persistence
+        LOG.exception("Restart Hooks: could not save the running marker")
 
 
 async def _startup_wrapper(
@@ -321,13 +440,16 @@ def async_schedule_startup(
 
     Runs as an entry background task so unload and removal cancel it
     (C3/C4). Returns the STARTED listener remover when one was registered,
-    else None.
+    else None. Never schedules once this session's shutdown has begun (B1):
+    with the startup sequence unsafe, post hooks must not run.
     """
     from . import _SESSION_STARTUP_DONE, _session
 
     data = entry.runtime_data
     session = _session(hass)
     if session.get(_SESSION_STARTUP_DONE):
+        return None
+    if _shutdown_started(hass):
         return None
     if data.startup_task is not None and not data.startup_task.done():
         # Already scheduled or running (C8): never schedule twice.
@@ -340,6 +462,8 @@ def async_schedule_startup(
 
     @callback
     def _on_started(_event: Event) -> None:
+        if _shutdown_started(hass):
+            return
         data.startup_task = entry.async_create_background_task(
             hass, _startup_wrapper(hass, entry), "restart_hooks_startup"
         )

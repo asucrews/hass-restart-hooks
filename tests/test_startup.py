@@ -37,6 +37,28 @@ from custom_components.restart_hooks.store import RestartHooksStore, ShutdownMar
 POST_EVENTS: list[dict[str, Any]] = []
 
 
+async def _setup_fail_script(hass: HomeAssistant) -> str:
+    """Set up a hook script that answers with ok:false (no_confirmation)."""
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "probe_fail": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": False}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    entry = er.async_get(hass).async_get("script.probe_fail")
+    assert entry is not None
+    return entry.id
+
+
 async def _setup_post_script(hass: HomeAssistant) -> None:
     """Set up a post hook that reports the variables it received."""
     POST_EVENTS.clear()
@@ -220,22 +242,28 @@ async def test_pre_results_carried_and_failure_raises_issue(
 
     Issues come from the outstanding-failures map (D14), not the raw
     results: the shutdown job reconciles each finished hook into the map.
+    The issue id uses the stable registry id (B6) and D16 keeps the failure
+    because the hook is still configured.
     """
-    await _setup_post_script(hass)
+    registry_id = await _setup_fail_script(hass)
     marker = _clean_marker(
-        pre_results=[{"script": "script.probe_one", "status": "timeout"}],
+        pre_results=[{"script": "script.probe_fail", "status": "timeout"}],
         outstanding={
-            "pre:script.probe_one": {
-                "script": "script.probe_one",
+            "pre:script.probe_fail": {
+                "script": "script.probe_fail",
                 "status": "timeout",
                 "error": "timeout",
                 "at": "2026-01-01T00:00:00+00:00",
             }
         },
     )
-    entry = await _setup_entry(hass, marker=marker)
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: ["script.probe_fail"]},
+        marker=marker,
+    )
     assert entry.runtime_data.pre_results == marker.pre_results
-    issue = ir.async_get(hass).issues.get((DOMAIN, "pre_probe_one"))
+    issue = ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}"))
     assert issue is not None
     assert issue.severity is ir.IssueSeverity.WARNING
 
@@ -442,12 +470,15 @@ async def test_pre_failure_flows_from_shutdown_to_next_startup(
     hass: HomeAssistant,
 ) -> None:
     """D14 end to end: a failing pre hook raises its issue at next startup."""
+    registry_id = await _setup_fail_script(hass)
     entry = await _setup_entry(
-        hass, options={CONF_PRE_SCRIPTS: ["script.probe_missing"]}
+        hass, options={CONF_PRE_SCRIPTS: ["script.probe_fail"]}
     )
     await hass.async_start()
     await hass.async_block_till_done()
-    assert ir.async_get(hass).issues.get((DOMAIN, "pre_probe_missing")) is None
+    assert (
+        ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}")) is None
+    )
     from custom_components.restart_hooks import _async_shutdown_job
 
     await _async_shutdown_job(hass, entry)
@@ -465,7 +496,7 @@ async def test_pre_failure_flows_from_shutdown_to_next_startup(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.runtime_data.reason != "first_start"
-    issue = ir.async_get(hass).issues.get((DOMAIN, "pre_probe_missing"))
+    issue = ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}"))
     assert issue is not None
 
 
@@ -476,14 +507,296 @@ async def test_empty_post_run_keeps_stored_post_results(
     marker = _clean_marker(
         post_results=[{"script": "script.probe_post", "status": "ok"}]
     )
-    await _setup_entry(hass, marker=marker)
+    entry = await _setup_entry(hass, marker=marker)
     # No post scripts configured, so the run itself records nothing — but the
-    # stored results from the marker survive.
+    # runtime results loaded at setup and the stored results both survive.
+    assert entry.runtime_data.post_results == [
+        {"script": "script.probe_post", "status": "ok"}
+    ]
     stored = await RestartHooksStore(hass).async_load()
     assert stored is not None
     assert stored.post_results == [
         {"script": "script.probe_post", "status": "ok"}
     ]
+
+
+async def _setup_mixed_post_scripts(hass: HomeAssistant) -> None:
+    """One failing post hook followed by a slow one (B5 scenario)."""
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "post_fail": {
+                    "sequence": [
+                        {"variables": {"hook_result": {"ok": False}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+                "post_slow": {
+                    "sequence": [
+                        {"delay": {"seconds": 30}},
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+
+async def test_post_progress_persists_each_completed_hook(
+    hass: HomeAssistant,
+) -> None:
+    """B5: the Store keeps earlier post failures even if a later hook hangs."""
+    await _setup_mixed_post_scripts(hass)
+    entry = await _setup_entry(
+        hass,
+        options={CONF_POST_SCRIPTS: ["script.post_fail", "script.post_slow"]},
+    )
+    await hass.async_block_till_done()
+    # The first hook failed fast; the slow one is still running: the failure
+    # is already persisted, without waiting for the end of the run.
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    outstanding = stored.outstanding
+    assert len(outstanding) == 1
+    key = next(iter(outstanding))
+    assert key.startswith("post:")
+    assert outstanding[key]["status"] == "no_confirmation"
+    # Stopping now interrupts the slow hook: it records no_confirmation too,
+    # and FINAL_WRITE persists both failures.
+    from custom_components.restart_hooks import _async_shutdown_job
+
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    hass.bus.async_fire("homeassistant_final_write")
+    await hass.async_block_till_done()
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert len(stored.outstanding) == 2
+    assert {item["status"] for item in stored.outstanding.values()} == {
+        "no_confirmation"
+    }
+
+
+async def test_prunes_failures_for_removed_hooks(
+    hass: HomeAssistant,
+) -> None:
+    """D16: failures for unconfigured or deleted hooks are dropped at startup."""
+    registry_id = await _setup_fail_script(hass)
+    marker = _clean_marker(
+        outstanding={
+            f"pre:{registry_id}": {
+                "script": "script.probe_fail",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            "pre:deadbeefdeadbeefdeadbeefdeadbeef": {
+                "script": "script.deleted",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+            "post:script.ghost": {
+                "script": "script.ghost",
+                "status": "error",
+                "error": "script not found",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    # probe_fail is no longer configured: everything must be pruned.
+    entry = await _setup_entry(hass, marker=marker)
+    assert entry.runtime_data.outstanding == {}
+    assert ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}")) is None
+    # And a configured hook keeps its failure.
+    entry2_options = {CONF_PRE_SCRIPTS: ["script.probe_fail"]}
+    hass.config_entries.async_update_entry(entry, options=entry2_options)
+    marker2 = _clean_marker(
+        outstanding={
+            f"pre:{registry_id}": {
+                "script": "script.probe_fail",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    await RestartHooksStore(hass).async_save(marker2)
+    hass.data.pop(DOMAIN)
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert set(entry.runtime_data.outstanding) == {f"pre:{registry_id}"}
+    assert (
+        ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}")) is not None
+    )
+
+
+async def test_renamed_successful_post_clears_stable_issue(
+    hass: HomeAssistant,
+) -> None:
+    """B6: a renamed hook clears its issue, which uses the stable registry id."""
+    await _setup_post_script(hass)
+    registry = er.async_get(hass)
+    probe_entry = registry.async_get("script.probe_post")
+    assert probe_entry is not None
+    registry_id = probe_entry.id
+    marker = _clean_marker(
+        outstanding={
+            f"post:{registry_id}": {
+                "script": "script.probe_post",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_POST_SCRIPTS: ["script.probe_post"]},
+        marker=marker,
+    )
+    await hass.async_block_till_done()
+    # The seeded failure was re-raised under the stable id, then the
+    # succeeding run cleared it again.
+    assert set(entry.runtime_data.outstanding) == set()
+    from custom_components.restart_hooks import _async_shutdown_job
+
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    hass.bus.async_fire("homeassistant_final_write")
+    await hass.async_block_till_done()
+    # A legacy entity-id-based issue left by an older version.
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        "post_probe_post",
+        is_fixable=False,
+        is_persistent=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="post_hook_failed",
+        translation_placeholders={
+            "script": "script.probe_post",
+            "error": "timeout",
+            "when": "then",
+        },
+    )
+    # Rename the script after configuration: the stored registry id still
+    # resolves, the hook succeeds, and no issue is left behind.
+    registry.async_update_entity(
+        "script.probe_post", new_entity_id="script.probe_renamed"
+    )
+    await hass.async_block_till_done()
+    hass.data.pop(DOMAIN)
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.post_results == [
+        {"script": "script.probe_renamed", "status": "ok"}
+    ]
+    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+
+
+async def test_reload_during_startup_reschedules_unfinished_work(
+    hass: HomeAssistant,
+) -> None:
+    """B4: a reload that interrupts startup reschedules only unfinished hooks."""
+    POST_EVENTS.clear()
+
+    @callback
+    def _record(event: Event) -> None:
+        POST_EVENTS.append(dict(event.data))
+
+    hass.bus.async_listen("post_ran", _record)
+    assert await async_setup_component(
+        hass,
+        "script",
+        {
+            "script": {
+                "probe_post": {
+                    "sequence": [
+                        {
+                            "event": "post_ran",
+                            "event_data": {
+                                "reason": "{{ reason }}",
+                                "clean": "{{ clean }}",
+                                "previous_version": "{{ previous_version }}",
+                            },
+                        },
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+                "probe_pause": {
+                    "sequence": [
+                        {"delay": {"seconds": 5}},
+                        {"variables": {"hook_result": {"ok": True}}},
+                        {"stop": "done", "response_variable": "hook_result"},
+                    ]
+                },
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    entry = await _setup_entry(
+        hass,
+        options={
+            CONF_POST_SCRIPTS: ["script.probe_post", "script.probe_pause"]
+        },
+    )
+    # Wait until probe_post finished; probe_pause is then in its long delay.
+    start = time.monotonic()
+    while len(entry.runtime_data.post_results) < 1:
+        assert time.monotonic() - start < 5, "post hooks never started"
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.1)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    # probe_post completed before the reload and is not re-run; probe_pause
+    # was interrupted (recorded no_confirmation) and is not re-run either.
+    assert POST_EVENTS == [
+        {"reason": "first_start", "clean": None, "previous_version": None}
+    ]
+    assert [result["script"] for result in entry.runtime_data.post_results] == [
+        "script.probe_post",
+        "script.probe_pause",
+    ]
+    assert [result["status"] for result in entry.runtime_data.post_results] == [
+        "ok",
+        "no_confirmation",
+    ]
+
+
+async def test_v1_marker_migrates_to_v2(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """A v1 marker (no at/version/boot/post/outstanding) loads and migrates."""
+    hass_storage["restart_hooks"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": "restart_hooks",
+        "data": {
+            "phase": "clean",
+            "pre_results": [{"script": "script.old", "status": "ok"}],
+        },
+    }
+    entry = await _setup_entry(hass)
+    assert entry.runtime_data.pre_results == [
+        {"script": "script.old", "status": "ok"}
+    ]
+    assert entry.runtime_data.outstanding == {}
+    # No version and no boot time: a clean non-update restart.
+    assert entry.runtime_data.reason == "restart_or_reboot"
+    stored = hass_storage["restart_hooks"]
+    assert stored["version"] == 2
+    assert stored["data"]["outstanding"] == {}
+    assert stored["data"]["post_results"] == []
 
 
 async def test_setup_migrates_entity_ids_to_registry_ids(
@@ -531,26 +844,30 @@ async def test_remove_entry_clears_store_and_issues(
     hass: HomeAssistant,
 ) -> None:
     """Removing the entry drops the marker and issues; re-add is first_start."""
-    await _setup_post_script(hass)
+    registry_id = await _setup_fail_script(hass)
     marker = _clean_marker(
         pre_results=[
             {
-                "script": "script.probe_one",
+                "script": "script.probe_fail",
                 "status": "timeout",
                 "error": "timeout",
             }
         ],
         outstanding={
-            "pre:script.probe_one": {
-                "script": "script.probe_one",
+            "pre:script.probe_fail": {
+                "script": "script.probe_fail",
                 "status": "timeout",
                 "error": "timeout",
                 "at": "2026-01-01T00:00:00+00:00",
             }
         },
     )
-    entry = await _setup_entry(hass, marker=marker)
-    assert ir.async_get(hass).issues.get((DOMAIN, "pre_probe_one")) is not None
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: ["script.probe_fail"]},
+        marker=marker,
+    )
+    assert ir.async_get(hass).issues.get((DOMAIN, f"pre_{registry_id}")) is not None
     assert await RestartHooksStore(hass).async_load() is not None
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()

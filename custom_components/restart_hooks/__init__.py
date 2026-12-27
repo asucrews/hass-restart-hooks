@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -41,7 +42,12 @@ from .const import (
 )
 from .const import DOMAIN as DOMAIN
 from .issues import reconcile_outstanding
-from .runner import STATUS_NO_CONFIRMATION, _resolve_hook, async_run_hooks
+from .runner import (
+    STATUS_NO_CONFIRMATION,
+    _async_turn_off_hook,
+    _resolve_hook,
+    async_run_hooks,
+)
 from .startup import (
     _listen_once,
     async_schedule_startup,
@@ -56,9 +62,18 @@ LOG = logging.getLogger(__name__)
 # the sequence again.
 _SESSION_STARTUP_DONE = "startup_done"
 _SESSION_DATA = "data"
-# Set once per HA session when the Stage 1 shutdown job runs. A second
-# overlapping stop returns at once instead of running the pre hooks again.
-_SESSION_SHUTDOWN_STARTED = "shutdown_started"
+# Set while the Stage 1 shutdown job runs its bounded pre-hook run, so a
+# second overlapping stop awaits the same run instead of starting another
+# one (B2). Also the integration's own "a shutdown is in progress" flag for
+# the startup side (B1): set before any await in the shutdown job. Cleared
+# when the job is cancelled, so a cancelled stop cannot disarm later
+# shutdowns; completed runs keep it set for the rest of the session.
+_SESSION_SHUTDOWN_FUTURE = "shutdown_future"
+# Hooks of the post run that already completed this session, so a reload
+# that reschedules interrupted startup work never re-runs them (B4).
+_SESSION_POST_DONE = "post_completed"
+# Whether the restart_hooks_started event already fired this session.
+_SESSION_EVENT_FIRED = "startup_event_fired"
 
 _boot_warning_logged = False
 
@@ -358,9 +373,10 @@ async def _pre_sequence(
     success, so it is recorded as no_confirmation (D12), not ok. Never
     raises except CancelledError.
     """
-    # (hook ref, recorded script name) for the hook currently running. The
-    # recorded name resolves registry ids to entity ids, like run_one_hook.
-    current: tuple[str, str] | None = None
+    # (hook ref, recorded script name, entity id) for the hook currently
+    # running. The recorded name resolves registry ids to entity ids, like
+    # run_one_hook.
+    current: tuple[str, str, str | None] | None = None
 
     def _started(ref: str) -> None:
         nonlocal current
@@ -368,7 +384,7 @@ async def _pre_sequence(
             _, _, entity_id = _resolve_hook(hass, ref)
         except (ValueError, AttributeError):
             entity_id = None
-        current = (ref, entity_id or ref)
+        current = (ref, entity_id or ref, entity_id)
 
     def _progress(result: dict[str, Any]) -> None:
         nonlocal current
@@ -390,7 +406,7 @@ async def _pre_sequence(
         )
     except asyncio.CancelledError:
         if current is not None:
-            ref, script = current
+            ref, script, entity_id = current
             cut: dict[str, Any] = {
                 "script": script,
                 "status": STATUS_NO_CONFIRMATION,
@@ -405,6 +421,10 @@ async def _pre_sequence(
                 data.outstanding, "pre", [ref], [cut]
             )
             current = None
+            # D17: stop the cut hook's script so it cannot act later. Best
+            # effort inside the bounded cleanup wait; never fails the job.
+            with suppress(asyncio.CancelledError):
+                await _async_turn_off_hook(hass, entity_id)
         raise
     except Exception:  # noqa: BLE001 - one bad sequence never fails shutdown
         LOG.exception("Restart Hooks: pre-hook sequence failed")
@@ -421,16 +441,34 @@ async def _async_shutdown_job(
 
     The clean marker saved at FINAL_WRITE is the only shutdown write (D13).
     The pre-hook run is bounded by a hard deadline measured from job start so
-    the job always returns by ~15 s, cancellation cleanup included.
+    the job always returns by ~15 s, cancellation cleanup included. A second
+    overlapping shutdown job awaits the first job's bounded run instead of
+    starting another one (B2).
     """
     data = entry.runtime_data
     session = _session(hass)
-    if session.get(_SESSION_SHUTDOWN_STARTED):
-        # Overlapping shutdown calls share one pre-hook run (core's re-entry
-        # guard only starts after Stage 1).
-        return
-    session[_SESSION_SHUTDOWN_STARTED] = True
     job_start = time.monotonic()
+    existing = session.get(_SESSION_SHUTDOWN_FUTURE)
+    if existing is not None and not existing.done():
+        # Another shutdown job is already running the pre hooks: await its
+        # bounded run instead of starting a second one.
+        with suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(
+                asyncio.shield(existing),
+                timeout=max(0.0, JOB_HOOK_BUDGET - (time.monotonic() - job_start)),
+            )
+        return
+    if existing is not None:
+        if existing.cancelled():
+            # A stale future from a cancelled stop: start fresh (N1).
+            session.pop(_SESSION_SHUTDOWN_FUTURE, None)
+        else:
+            # The first job already ran the hooks to completion (W2).
+            return
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    # Set before any await: this is also the integration's own "a shutdown
+    # is in progress" flag for the startup side (B1).
+    session[_SESSION_SHUTDOWN_FUTURE] = future
 
     async def _save_clean() -> None:
         try:
@@ -457,70 +495,83 @@ async def _async_shutdown_job(
         _listen_once(hass, EVENT_HOMEASSISTANT_FINAL_WRITE, _save_clean_marker)
     )
 
-    # A startup (post-hook) task still running is cancelled before the pre
-    # hooks, so post hooks never continue into the shutdown.
-    await async_cancel_startup(data)
-
-    if not data.setup_complete:
-        # The entry was still setting up when the shutdown started; its
-        # scripts may not exist yet, so the pre hooks are skipped.
-        LOG.warning(
-            "Restart Hooks: shutdown started before setup finished; "
-            "pre hooks skipped"
-        )
-        return
-
-    options = dict(entry.options)
-    pre_scripts: list[str] = [str(ref) for ref in options.get(CONF_PRE_SCRIPTS, [])]
-    per_hook_timeout = _timeout_option(
-        options,
-        CONF_PRE_HOOK_TIMEOUT,
-        DEFAULT_PRE_HOOK_TIMEOUT,
-        MAX_PRE_HOOK_TIMEOUT,
-    )
-    total_timeout = _timeout_option(
-        options,
-        CONF_PRE_TOTAL_TIMEOUT,
-        DEFAULT_PRE_TOTAL_TIMEOUT,
-        MAX_PRE_TOTAL_TIMEOUT,
-    )
-
-    # Start fresh: if this job is cancelled, FINAL_WRITE saves whatever hooks
-    # finished, not the previous run's results.
-    data.pre_results = []
-
-    # Set when the sequence is cut by the budget (not by job cancellation),
-    # so the in-flight hook is recorded with the right reason.
-    state: dict[str, bool] = {}
-    seq = asyncio.ensure_future(
-        _pre_sequence(
-            hass, data, pre_scripts, per_hook_timeout, total_timeout, state
-        )
-    )
-
-    def _silence(task: asyncio.Task[None]) -> None:
-        if task.done() and not task.cancelled():
-            task.exception()
-
-    seq.add_done_callback(_silence)
+    seq: asyncio.Task[None] | None = None
     try:
-        budget_left = max(0.0, JOB_HOOK_BUDGET - (time.monotonic() - job_start))
-        await asyncio.wait_for(asyncio.shield(seq), timeout=budget_left)
-    except TimeoutError:
-        state["budget_spent"] = True
-        LOG.warning(
-            "Restart Hooks: pre hooks exceeded the shutdown budget; cancelling"
-        )
-        seq.cancel()
-        await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
-        if not seq.done():
-            LOG.error(
-                "Restart Hooks: pre-hook sequence did not stop; "
-                "continuing shutdown without it"
+        # A startup (post-hook) task still running is cancelled before the
+        # pre hooks, so post hooks never continue into the shutdown.
+        await async_cancel_startup(data)
+
+        if not data.setup_complete:
+            # The entry was still setting up when the shutdown started; its
+            # scripts may not exist yet, so the pre hooks are skipped.
+            LOG.warning(
+                "Restart Hooks: shutdown started before setup finished; "
+                "pre hooks skipped"
             )
+            return
+
+        options = dict(entry.options)
+        pre_scripts: list[str] = [
+            str(ref) for ref in options.get(CONF_PRE_SCRIPTS, [])
+        ]
+        per_hook_timeout = _timeout_option(
+            options,
+            CONF_PRE_HOOK_TIMEOUT,
+            DEFAULT_PRE_HOOK_TIMEOUT,
+            MAX_PRE_HOOK_TIMEOUT,
+        )
+        total_timeout = _timeout_option(
+            options,
+            CONF_PRE_TOTAL_TIMEOUT,
+            DEFAULT_PRE_TOTAL_TIMEOUT,
+            MAX_PRE_TOTAL_TIMEOUT,
+        )
+
+        # Start fresh: if this job is cancelled, FINAL_WRITE saves whatever
+        # hooks finished, not the previous run's results.
+        data.pre_results = []
+
+        # Set when the sequence is cut by the budget (not by job
+        # cancellation), so the in-flight hook is recorded with the right
+        # reason.
+        state: dict[str, bool] = {}
+        seq = asyncio.ensure_future(
+            _pre_sequence(
+                hass, data, pre_scripts, per_hook_timeout, total_timeout, state
+            )
+        )
+
+        def _silence(task: asyncio.Task[None]) -> None:
+            if task.done() and not task.cancelled():
+                task.exception()
+
+        seq.add_done_callback(_silence)
+        try:
+            budget_left = max(0.0, JOB_HOOK_BUDGET - (time.monotonic() - job_start))
+            await asyncio.wait_for(asyncio.shield(seq), timeout=budget_left)
+        except TimeoutError:
+            state["budget_spent"] = True
+            LOG.warning(
+                "Restart Hooks: pre hooks exceeded the shutdown budget; cancelling"
+            )
+            seq.cancel()
+            await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
+            if not seq.done():
+                LOG.error(
+                    "Restart Hooks: pre-hook sequence did not stop; "
+                    "continuing shutdown without it"
+                )
     except asyncio.CancelledError:
-        # The job itself is being cancelled (Stage 1 timeout): stop the
-        # sequence too before propagating.
-        seq.cancel()
-        await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
+        # The job itself is being cancelled: stop the sequence, clear the
+        # session guard so a cancelled stop cannot disarm later shutdowns,
+        # and propagate. FINAL_WRITE still fires for a real shutdown and
+        # saves whatever was recorded.
+        if seq is not None:
+            seq.cancel()
+            await asyncio.wait((seq,), timeout=JOB_CLEANUP_WAIT)
+        future.cancel()
+        session.pop(_SESSION_SHUTDOWN_FUTURE, None)
         raise
+    finally:
+        if not future.done():
+            future.set_result(None)

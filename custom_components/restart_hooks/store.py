@@ -36,16 +36,32 @@ class ShutdownMarker:
     outstanding: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-class RestartHooksStore:
+class RestartHooksStore(Store[dict[str, Any]]):
     """Load and save the shutdown marker via Home Assistant's storage helper."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Create the store wrapper."""
-        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        super().__init__(hass, STORAGE_VERSION, STORAGE_KEY)
 
-    async def async_load(self) -> ShutdownMarker | None:
+    async def _async_migrate_func(
+        self,
+        old_major_version: int,  # noqa: ARG002 - signature required by Store
+        old_minor_version: int,  # noqa: ARG002 - signature required by Store
+        old_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Migrate a v1 marker to v2: default the fields v1 never wrote."""
+        data = dict(old_data)
+        data.setdefault("at", None)
+        data.setdefault("version", None)
+        data.setdefault("boot_timestamp", None)
+        data.setdefault("pre_results", [])
+        data.setdefault("post_results", [])
+        data.setdefault("outstanding", {})
+        return data
+
+    async def async_load(self) -> ShutdownMarker | None:  # type: ignore[override]
         """Load the marker, or None when nothing was stored yet."""
-        data = await self._store.async_load()
+        data = await super().async_load()
         if not isinstance(data, dict):
             return None
         return ShutdownMarker(
@@ -58,10 +74,10 @@ class RestartHooksStore:
             outstanding=dict(data.get("outstanding") or {}),
         )
 
-    async def async_save(self, marker: ShutdownMarker) -> None:
-        """Persist the marker."""
-        await self._store.async_save(asdict(marker))
-
-    async def async_remove(self) -> None:
-        """Delete the marker, e.g. when the entry is removed."""
-        await self._store.async_remove()
+    async def async_save(
+        self, marker: ShutdownMarker | dict[str, Any]
+    ) -> None:
+        """Persist the marker, or the raw dict Home Assistant saves after migration."""
+        if isinstance(marker, ShutdownMarker):
+            marker = asdict(marker)
+        await super().async_save(marker)
