@@ -144,11 +144,13 @@ def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
     bodies included. Only absence proves deletion. A null section (e.g. an
     empty ``!include`` file) is valid and contributes no keys — HA's own
     package merge coerces it to empty the same way, as its loader does for
-    every falsy top-level value before we ever see it. Any other present
-    but invalid section (a scalar, a number, ...) makes the whole read
-    uncertain: returns None so callers keep, never prune. Scalar list items
-    cannot name a script and are ignored — HA reports those per item without
-    invalidating the section.
+    every falsy top-level value before we ever see it. The walk is fail
+    closed: ANY item it cannot read as a script key — a scalar or null
+    list item, a nested list, a scalar or number section, anything else —
+    returns None so callers keep, never prune. A non-dict list item fails
+    HA's own script validation for the whole domain, so a key set that
+    skipped it would be incomplete. Only verified valid-empty shapes
+    (null sections, empty mappings and lists) contribute no keys.
     """
     from homeassistant.config import extract_domain_configs
 
@@ -161,13 +163,10 @@ def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
             keys.update(str(item) for item in value)
             continue
         if isinstance(value, list):
-            stack = list(value)
-            while stack:
-                current = stack.pop()
-                if isinstance(current, dict):
-                    keys.update(str(item) for item in current)
-                elif isinstance(current, list):
-                    stack.extend(current)
+            for item in value:
+                if not isinstance(item, dict):
+                    return None
+                keys.update(str(sub) for sub in item)
             continue
         return None
     return keys
