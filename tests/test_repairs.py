@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import Any
 
 from homeassistant import data_entry_flow
@@ -222,6 +224,19 @@ async def test_fix_flow_clears_session_record_after_unload(
     assert f"pre:{ref}" not in entry.runtime_data.outstanding
     assert f"post:{ref}" in entry.runtime_data.outstanding
     assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
+
+
+def test_hook_issue_strings_render_context() -> None:
+    """Item 3: titles and confirm steps name the script, error and timing."""
+    root = Path(__file__).parent.parent / "custom_components" / "restart_hooks"
+    for name in ("strings.json", "translations/en.json"):
+        issues = json.loads((root / name).read_text())["issues"]
+        for key in ("pre_hook_failed", "post_hook_failed"):
+            assert "{script}" in issues[key]["title"]
+            confirm = issues[key]["fix_flow"]["step"]["confirm"]["description"]
+            for placeholder in ("{script}", "{error}", "{when}"):
+                assert placeholder in confirm, (name, key, placeholder)
+            assert "successful run" in confirm, (name, key)
 
 
 async def test_fix_flow_serialized_with_save(hass: HomeAssistant) -> None:

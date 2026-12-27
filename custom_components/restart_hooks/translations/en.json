@@ -28,12 +28,12 @@
   },
   "issues": {
     "pre_hook_failed": {
-      "title": "Pre-restart hook failed",
+      "title": "Pre-restart hook {script} failed",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Clear this pre-restart hook warning?",
-            "description": "Remove the stored failure for {script} ({error}) so this warning is not raised again. If the hook fails again, the failure — and the warning — come back."
+            "description": "Remove the stored failure for {script} ({error}, recorded {when}) so this warning is not raised again. Fix the underlying script — a later successful run also clears the failure. If the hook fails again, the warning comes back."
           }
         },
         "abort": {
@@ -42,12 +42,12 @@
       }
     },
     "post_hook_failed": {
-      "title": "Post-startup hook failed",
+      "title": "Post-startup hook {script} failed",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Clear this post-startup hook warning?",
-            "description": "Remove the stored failure for {script} ({error}) so this warning is not raised again. If the hook fails again, the failure — and the warning — come back."
+            "description": "Remove the stored failure for {script} ({error}, recorded {when}) so this warning is not raised again. Fix the underlying script — a later successful run also clears the failure. If the hook fails again, the warning comes back."
           }
         },
         "abort": {
