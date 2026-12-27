@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.components.hassio.exceptions import HassioNotReadyError
-from homeassistant.components.script.config import async_validate_config_item
+from homeassistant.config import async_hass_config_yaml
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import (
     EVENT_HOMEASSISTANT_STARTED,
@@ -20,9 +20,11 @@ from homeassistant.core import (
 )
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.entity_component import EntityComponent
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    patch_yaml_files,
+)
 
 from custom_components.restart_hooks import _OWNER_KEY, _async_boot_timestamp
 from custom_components.restart_hooks.const import (
@@ -33,7 +35,11 @@ from custom_components.restart_hooks.const import (
     PHASE_CLEAN,
     PHASE_RUNNING,
 )
-from custom_components.restart_hooks.runner import classify_hook_ref
+from custom_components.restart_hooks.issues import prune_outstanding
+from custom_components.restart_hooks.runner import (
+    _async_script_config_keys,
+    classify_hook_ref,
+)
 from custom_components.restart_hooks.startup import _async_boot_timestamp_ready
 from custom_components.restart_hooks.store import RestartHooksStore, ShutdownMarker
 
@@ -937,66 +943,75 @@ async def test_reload_runs_nothing_new(hass: HomeAssistant) -> None:
 async def test_deleted_script_with_registry_entry_pruned_and_skipped(
     hass: HomeAssistant,
 ) -> None:
-    """F2: a YAML-deleted script is pruned and never runs.
+    """F2/d: a YAML-deleted script is pruned and never runs.
 
-    Deleting a script from YAML leaves a restored registry entry but no
-    entity state. The seeded pre/post failures are dropped (not re-raised),
-    and the post dispatch skips the hook instead of recording a fresh
-    failure.
+    Genuine deletion: the key is removed from the raw config and scripts
+    reloaded. The registry keeps a restored placeholder entry, but the raw
+    config loads cleanly without the key — positive proof the script is
+    gone. The seeded pre/post failures are dropped (not re-raised), and
+    the post dispatch skips the hook instead of recording a fresh failure.
     """
-    assert await async_setup_component(
-        hass,
-        "script",
-        {
-            "script": {
-                "gone": {
-                    "sequence": [
-                        {"variables": {"hook_result": {"ok": True}}},
-                        {"stop": "done", "response_variable": "hook_result"},
-                    ]
-                }
-            }
-        },
-    )
+    files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": (
+            "gone:\n"
+            "  sequence:\n"
+            "    - variables:\n"
+            "        hook_result:\n"
+            "          ok: true\n"
+            "    - stop: done\n"
+            "      response_variable: hook_result\n"
+        ),
+    }
+    with patch_yaml_files(files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
     await hass.async_block_till_done()
     registry = er.async_get(hass)
     ref = registry.async_get("script.gone").id
-    with patch.object(
-        EntityComponent, "async_prepare_reload", return_value={"script": {}}
-    ):
+    deleted_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": "{}\n",
+    }
+    with patch_yaml_files(deleted_files):
         await hass.services.async_call("script", "reload", {}, blocking=True)
-    await hass.async_block_till_done()
-    # The registry keeps a restored placeholder entry with a restored
-    # unavailable state, but the entity and its service are gone.
-    leftover = hass.states.get("script.gone")
-    assert leftover is not None
-    assert leftover.state == "unavailable"
-    assert leftover.attributes.get("restored")
-    marker = _clean_marker(
-        outstanding={
-            f"pre:{ref}": {
-                "script": "script.gone",
-                "status": "timeout",
-                "error": "timeout",
-                "at": "2026-01-01T00:00:00+00:00",
-            },
-            f"post:{ref}": {
-                "script": "script.gone",
-                "status": "timeout",
-                "error": "timeout",
-                "at": "2026-01-01T00:00:00+00:00",
-            },
-        }
-    )
-    entry = await _setup_entry(
-        hass,
-        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
-        marker=marker,
-    )
-    await hass.async_block_till_done()
-    assert entry.runtime_data.outstanding == {}
-    assert entry.runtime_data.post_results == []
-    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        await hass.async_block_till_done()
+        # The registry keeps a restored placeholder entry, but the entity
+        # and its service are gone — and the raw config no longer has key.
+        leftover = hass.states.get("script.gone")
+        assert leftover is not None
+        assert leftover.state == "unavailable"
+        assert leftover.attributes.get("restored")
+        assert not hass.services.has_service("script", "gone")
+        assert await _async_script_config_keys(hass) == set()
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.gone",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_block_till_done()
+        assert classify_hook_ref(
+            hass, ref, await _async_script_config_keys(hass)
+        ) == "deleted"
+        assert entry.runtime_data.outstanding == {}
+        assert entry.runtime_data.post_results == []
+        assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
 
 
 async def test_renamed_then_replaced_script_pruned_as_deleted(
@@ -1008,24 +1023,37 @@ async def test_renamed_then_replaced_script_pruned_as_deleted(
     key is replaced by shutdown_cleanup and scripts reloaded. The old entry
     keeps the entity id as a restored placeholder while the replacement
     owns the script.shutdown_cleanup service (as script.shutdown_cleanup_2).
-    The old hook's unique_id (old_cleanup) has no service, so it must
-    classify as deleted: seeded failures are pruned, issues dropped, the
+    The raw config loads cleanly without the old key — positive proof the
+    old hook is deleted: seeded failures are pruned, issues dropped, the
     hook is skipped, and the replacement never runs in its place.
     """
-    assert await async_setup_component(
-        hass,
-        "script",
-        {
-            "script": {
-                "old_cleanup": {
-                    "sequence": [
-                        {"variables": {"hook_result": {"ok": True}}},
-                        {"stop": "done", "response_variable": "hook_result"},
-                    ]
-                }
-            }
-        },
-    )
+    old_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": (
+            "old_cleanup:\n"
+            "  sequence:\n"
+            "    - variables:\n"
+            "        hook_result:\n"
+            "          ok: true\n"
+            "    - stop: done\n"
+            "      response_variable: hook_result\n"
+        ),
+    }
+    new_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": (
+            "shutdown_cleanup:\n"
+            "  sequence:\n"
+            "    - variables:\n"
+            "        hook_result:\n"
+            "          ok: true\n"
+            "    - stop: done\n"
+            "      response_variable: hook_result\n"
+        ),
+    }
+    with patch_yaml_files(old_files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
     await hass.async_block_till_done()
     registry = er.async_get(hass)
     ref = registry.async_get("script.old_cleanup").id
@@ -1033,56 +1061,162 @@ async def test_renamed_then_replaced_script_pruned_as_deleted(
         "script.old_cleanup", new_entity_id="script.shutdown_cleanup"
     )
     await hass.async_block_till_done()
-    replaced: list[dict[str, Any]] = []
-
-    @callback
-    def _replacement_ran(event: Event) -> None:
-        replaced.append(dict(event.data))
-
-    hass.bus.async_listen("replacement_ran", _replacement_ran)
-    validated = await async_validate_config_item(
-        hass,
-        "shutdown_cleanup",
-        {
-            "sequence": [
-                {"event": "replacement_ran"},
-                {"variables": {"hook_result": {"ok": True}}},
-                {"stop": "done", "response_variable": "hook_result"},
-            ]
-        },
-    )
-    assert validated is not None
-    with patch.object(
-        EntityComponent,
-        "async_prepare_reload",
-        return_value={"script": {"shutdown_cleanup": validated}},
-    ):
+    with patch_yaml_files(new_files):
         await hass.services.async_call("script", "reload", {}, blocking=True)
+        await hass.async_block_till_done()
+        # Collision shape: the old entry keeps the name as a restored
+        # placeholder; the replacement owns the service under a suffixed
+        # name — and the raw config no longer has the old key.
+        old_entry = registry.async_get("script.shutdown_cleanup")
+        assert old_entry is not None and old_entry.id == ref
+        assert old_entry.unique_id == "old_cleanup"
+        new_entry = registry.async_get("script.shutdown_cleanup_2")
+        assert new_entry is not None
+        assert new_entry.unique_id == "shutdown_cleanup"
+        assert not hass.services.has_service("script", "old_cleanup")
+        assert hass.services.has_service("script", "shutdown_cleanup")
+        stub = hass.states.get("script.shutdown_cleanup")
+        assert stub is not None
+        assert stub.state == "unavailable"
+        assert stub.attributes.get("restored")
+        keys = await _async_script_config_keys(hass)
+        assert keys == {"shutdown_cleanup"}
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.old_cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.old_cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_block_till_done()
+        assert classify_hook_ref(hass, ref, keys) == "deleted"
+        assert entry.runtime_data.outstanding == {}
+        assert entry.runtime_data.post_results == []
+        assert not [
+            key for key in ir.async_get(hass).issues if key[0] == DOMAIN
+        ]
+
+
+async def test_invalid_script_body_keeps_failure_at_cold_start(
+    hass: HomeAssistant,
+) -> None:
+    """a: an invalid script body at cold start keeps failures and errors.
+
+    The key is present in the raw config but its body is invalid, so the
+    script integration drops it (restored placeholder, no service). That is
+    not a deletion: the seeded failures are kept and re-raised, and the
+    post hook is recorded as an error, not skipped silently.
+    """
+    hass.set_state(CoreState.starting)
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": "cleanup:\n  - event: cleanup_run\n",
+    }
+    with patch_yaml_files(files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
+        await hass.async_block_till_done()
+        assert not hass.services.has_service("script", "cleanup")
+        keys = await _async_script_config_keys(hass)
+        assert keys == {"cleanup"}
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+            marker=marker,
+        )
+        await hass.async_start()
+        await hass.async_block_till_done()
+        data = entry.runtime_data
+        if data.startup_task is not None:
+            await asyncio.wait_for(data.startup_task, 30)
+        await hass.async_block_till_done()
+        stub = hass.states.get("script.cleanup")
+        assert stub is not None
+        assert stub.state == "unavailable"
+        assert stub.attributes.get("restored")
+        assert classify_hook_ref(hass, ref, keys) == "ok"
+        assert set(entry.runtime_data.outstanding) == {f"pre:{ref}", f"post:{ref}"}
+        assert len(
+            [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        ) == 2
+        assert len(entry.runtime_data.post_results) == 1
+        assert entry.runtime_data.post_results[0]["status"] == "error"
+
+
+async def test_invalid_body_reload_keeps_pre_failure_at_shutdown(
+    hass: HomeAssistant,
+) -> None:
+    """b: an invalid body introduced by reload keeps the pre failure.
+
+    The script is valid at startup (failure kept, issue raised), then a
+    reload with an invalid body drops its service. The next shutdown must
+    keep the pre failure: no config read, no pruning — the dispatch attempt
+    records an error and the failure stays.
+    """
+    from custom_components.restart_hooks import _async_shutdown_job
+
+    valid_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": (
+            "cleanup:\n"
+            "  sequence:\n"
+            "    - variables:\n"
+            "        hook_result:\n"
+            "          ok: true\n"
+            "    - stop: done\n"
+            "      response_variable: hook_result\n"
+        ),
+    }
+    invalid_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": "cleanup:\n  - event: cleanup_run\n",
+    }
+    with patch_yaml_files(valid_files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
     await hass.async_block_till_done()
-    # Collision shape: the old entry keeps the name as a restored
-    # placeholder; the replacement owns the service under a suffixed name.
-    old_entry = registry.async_get("script.shutdown_cleanup")
-    assert old_entry is not None and old_entry.id == ref
-    assert old_entry.unique_id == "old_cleanup"
-    new_entry = registry.async_get("script.shutdown_cleanup_2")
-    assert new_entry is not None
-    assert new_entry.unique_id == "shutdown_cleanup"
-    assert not hass.services.has_service("script", "old_cleanup")
-    assert hass.services.has_service("script", "shutdown_cleanup")
-    stub = hass.states.get("script.shutdown_cleanup")
-    assert stub is not None
-    assert stub.state == "unavailable"
-    assert stub.attributes.get("restored")
+    registry = er.async_get(hass)
+    ref = registry.async_get("script.cleanup").id
+    assert hass.services.has_service("script", "cleanup")
     marker = _clean_marker(
         outstanding={
             f"pre:{ref}": {
-                "script": "script.old_cleanup",
-                "status": "timeout",
-                "error": "timeout",
-                "at": "2026-01-01T00:00:00+00:00",
-            },
-            f"post:{ref}": {
-                "script": "script.old_cleanup",
+                "script": "script.cleanup",
                 "status": "timeout",
                 "error": "timeout",
                 "at": "2026-01-01T00:00:00+00:00",
@@ -1090,16 +1224,231 @@ async def test_renamed_then_replaced_script_pruned_as_deleted(
         }
     )
     entry = await _setup_entry(
-        hass,
-        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
-        marker=marker,
+        hass, options={CONF_PRE_SCRIPTS: [ref]}, marker=marker
     )
     await hass.async_block_till_done()
-    assert classify_hook_ref(hass, ref) == "deleted"
-    assert entry.runtime_data.outstanding == {}
-    assert entry.runtime_data.post_results == []
-    assert not [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
-    assert replaced == []
+    assert set(entry.runtime_data.outstanding) == {f"pre:{ref}"}
+    with patch_yaml_files(invalid_files):
+        await hass.services.async_call("script", "reload", {}, blocking=True)
+    await hass.async_block_till_done()
+    assert not hass.services.has_service("script", "cleanup")
+    await _async_shutdown_job(hass, entry)
+    await hass.async_block_till_done()
+    assert set(entry.runtime_data.outstanding) == {f"pre:{ref}"}
+    assert len(entry.runtime_data.pre_results) == 1
+    assert entry.runtime_data.pre_results[0]["status"] == "error"
+
+
+async def test_renamed_collision_with_invalid_body_keeps_failure(
+    hass: HomeAssistant,
+) -> None:
+    """c: rename-then-replace where the replacement body is invalid.
+
+    The old key is absent from a cleanly loaded config, so the old hook is
+    still deleted and pruned. The replacement key is present but its body
+    was broken by a later edit, so its service is missing without proof of
+    deletion: the new hook's seeded failure is kept and its post run
+    records an error.
+    """
+    old_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": (
+            "old_cleanup:\n"
+            "  sequence:\n"
+            "    - variables:\n"
+            "        hook_result:\n"
+            "          ok: true\n"
+            "    - stop: done\n"
+            "      response_variable: hook_result\n"
+        ),
+    }
+    new_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": (
+            "shutdown_cleanup:\n"
+            "  sequence:\n"
+            "    - variables:\n"
+            "        hook_result:\n"
+            "          ok: true\n"
+            "    - stop: done\n"
+            "      response_variable: hook_result\n"
+        ),
+    }
+    invalid_new_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": "shutdown_cleanup:\n  - event: cleanup_run\n",
+    }
+    with patch_yaml_files(old_files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    old_ref = registry.async_get("script.old_cleanup").id
+    registry.async_update_entity(
+        "script.old_cleanup", new_entity_id="script.shutdown_cleanup"
+    )
+    await hass.async_block_till_done()
+    with patch_yaml_files(new_files):
+        await hass.services.async_call("script", "reload", {}, blocking=True)
+        await hass.async_block_till_done()
+        assert registry.async_get("script.shutdown_cleanup_2") is not None
+        assert hass.services.has_service("script", "shutdown_cleanup")
+    await hass.async_block_till_done()
+    new_ref = registry.async_get("script.shutdown_cleanup_2").id
+    with patch_yaml_files(invalid_new_files):
+        await hass.services.async_call("script", "reload", {}, blocking=True)
+        await hass.async_block_till_done()
+        assert not hass.services.has_service("script", "old_cleanup")
+        assert not hass.services.has_service("script", "shutdown_cleanup")
+        keys = await _async_script_config_keys(hass)
+        assert keys == {"shutdown_cleanup"}
+        assert classify_hook_ref(hass, old_ref, keys) == "deleted"
+        assert classify_hook_ref(hass, new_ref, keys) == "ok"
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{old_ref}": {
+                    "script": "script.old_cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{old_ref}": {
+                    "script": "script.old_cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"pre:{new_ref}": {
+                    "script": "script.shutdown_cleanup_2",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+                f"post:{new_ref}": {
+                    "script": "script.shutdown_cleanup_2",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass,
+            options={
+                CONF_PRE_SCRIPTS: [old_ref, new_ref],
+                CONF_POST_SCRIPTS: [old_ref, new_ref],
+            },
+            marker=marker,
+        )
+        await hass.async_block_till_done()
+        assert set(entry.runtime_data.outstanding) == {
+            f"pre:{new_ref}",
+            f"post:{new_ref}",
+        }
+        assert len(entry.runtime_data.post_results) == 1
+        assert entry.runtime_data.post_results[0]["status"] == "error"
+        assert len(
+            [key for key in ir.async_get(hass).issues if key[0] == DOMAIN]
+        ) == 2
+
+
+async def test_unreadable_config_keeps_failure(
+    hass: HomeAssistant,
+) -> None:
+    """e: a loader failure means uncertain, never deleted.
+
+    The raw config cannot be parsed, so no key set is available. The
+    seeded failures are kept by the prune pass and the dispatch gate still
+    returns ok (attempt and record, never prune on uncertainty).
+    """
+    from custom_components.restart_hooks.runner import check_hook_dispatch
+
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    broken_files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": "cleanup: [\n",
+    }
+    with patch_yaml_files(broken_files):
+        assert await _async_script_config_keys(hass) is None
+        outstanding = {
+            f"pre:{ref}": {
+                "script": "script.cleanup",
+                "status": "timeout",
+                "error": "timeout",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        }
+        entry = await _setup_entry(hass, options={CONF_PRE_SCRIPTS: [ref]})
+        assert prune_outstanding(
+            hass, outstanding, [ref], [], await _async_script_config_keys(hass)
+        ) == outstanding
+        assert await check_hook_dispatch(hass, entry.entry_id, ref, None) == "ok"
+
+
+async def test_shutdown_performs_no_config_read(
+    hass: HomeAssistant,
+) -> None:
+    """f: the shutdown pre-hook job never reads the raw config.
+
+    With an invalid script body (service missing, placeholder present) the
+    shutdown dispatch attempts the call, records an error, and keeps the
+    pre failure — while the config loader stays untouched.
+    """
+    from custom_components.restart_hooks import _async_shutdown_job
+    from custom_components.restart_hooks import runner as runner_module
+
+    hass.set_state(CoreState.starting)
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    files = {
+        "configuration.yaml": "script: !include scripts.yaml\n",
+        "scripts.yaml": "cleanup:\n  - event: cleanup_run\n",
+    }
+    with patch_yaml_files(files):
+        conf = await async_hass_config_yaml(hass)
+        assert await async_setup_component(hass, "script", conf)
+        await hass.async_block_till_done()
+        marker = _clean_marker(
+            outstanding={
+                f"pre:{ref}": {
+                    "script": "script.cleanup",
+                    "status": "timeout",
+                    "error": "timeout",
+                    "at": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        entry = await _setup_entry(
+            hass, options={CONF_PRE_SCRIPTS: [ref]}, marker=marker
+        )
+        await hass.async_start()
+        await hass.async_block_till_done()
+        data = entry.runtime_data
+        if data.startup_task is not None:
+            await asyncio.wait_for(data.startup_task, 30)
+        await hass.async_block_till_done()
+        assert set(entry.runtime_data.outstanding) == {f"pre:{ref}"}
+        calls: list[str] = []
+        _real_keys = runner_module._async_script_config_keys
+
+        async def _spy(hass_: HomeAssistant) -> set[str] | None:
+            calls.append("keys")
+            return await _real_keys(hass_)
+
+        with patch.object(runner_module, "_async_script_config_keys", _spy):
+            await _async_shutdown_job(hass, entry)
+            await hass.async_block_till_done()
+        assert calls == []
+        assert set(entry.runtime_data.outstanding) == {f"pre:{ref}"}
+        assert len(entry.runtime_data.pre_results) == 1
+        assert entry.runtime_data.pre_results[0]["status"] == "error"
 
 
 async def test_deleted_script_registry_removed_pruned_and_skipped(
