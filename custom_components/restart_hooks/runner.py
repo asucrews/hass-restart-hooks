@@ -26,6 +26,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntryState
@@ -133,36 +134,106 @@ async def async_run_hooks(
     return results
 
 
+def _script_section_keys(conf: dict[str, Any]) -> set[str]:
+    """Raw script keys in one config mapping (main config or one package).
+
+    Uses HA's own section discovery (``extract_domain_configs``), so the
+    ``script`` section and every labeled ``script <label>`` section count —
+    HA's script validator reads all of them via ``config_per_platform``. A
+    key counts as present whatever its value is: empty, falsy or invalid
+    bodies included. Only absence proves deletion. Never raises on odd
+    shapes: non-dict items cannot name a script and are ignored.
+    """
+    from homeassistant.config import config_per_platform
+
+    keys: set[str] = set()
+    for _platform, item in config_per_platform(conf, "script"):
+        stack = [item]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                keys.update(str(key) for key in current)
+            elif isinstance(current, list):
+                stack.extend(current)
+    return keys
+
+
 async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
-    """Raw keys of the ``script:`` config section, or None when uncertain.
+    """Raw script keys from the config and every package, or None if uncertain.
 
     Positive proof for deletion (D16): only a cleanly loaded config whose
-    ``script:`` section lacks the key proves a script is gone. Returns None
-    when the config cannot be read (missing file, parse error, loader
-    failure) or the section is not a mapping — callers must treat the
-    script as transient then, never deleted. Uses HA's own loader
-    (``conf_util.async_hass_config_yaml``), which resolves ``!include`` and
-    merges packages; the script integration only reads the exact ``script``
-    key, so split ``script <label>`` keys cannot create scripts and are
-    ignored. The loader offloads to the executor, so this never blocks the
-    loop — but never call it from the shutdown pre-hook job (Stage 1 time
-    budget): at shutdown a missing service is skip-and-keep without proof.
+    script sections lack the key proves a script is gone. Returns None when
+    the config cannot be read (missing file, parse error, loader failure),
+    when any package fails to load or merge, or for any other structural
+    surprise — callers must treat the script as transient then, never
+    deleted. Reads with HA's own YAML loader (executor offload, ``!include``
+    support), enumerates sections with HA's own ``config_per_platform``
+    helper (so labeled ``script <label>`` sections count), and gathers keys
+    from the main config and every raw package BEFORE merging (merging can
+    drop falsy values, and a merge error invalidates the whole picture). A
+    package load or merge error is detected by running HA's own
+    ``merge_packages_config`` on the raw config with an error-flagging
+    callback — the same merge HA runs, so what it accepts or rejects is
+    exactly what HA accepts or rejects. Never call this from the shutdown
+    pre-hook job (Stage 1 time budget): at shutdown a missing service is
+    skip-and-keep without proof.
     """
     from homeassistant import config as hass_config
+    from homeassistant.config import load_yaml_config_file, merge_packages_config
+    from homeassistant.const import CONF_PACKAGES
+    from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN
+    from homeassistant.util.yaml.loader import Secrets
 
     try:
-        conf = await hass_config.async_hass_config_yaml(hass)
+        raw = await hass.loop.run_in_executor(
+            None,
+            load_yaml_config_file,
+            hass.config.path(hass_config.YAML_CONFIG_FILE),
+            Secrets(Path(hass.config.config_dir)),
+        )
     except Exception:  # noqa: BLE001 - any loader failure means uncertain
-        LOG.debug("Restart Hooks: could not read script config keys")
+        LOG.debug("Restart Hooks: could not read the raw configuration")
         return None
-    if not isinstance(conf, dict):
+    if not isinstance(raw, dict):
         return None
-    section = conf.get("script")
-    if section is None:
-        return set()
-    if not isinstance(section, dict):
+    keys = _script_section_keys(raw)
+    try:
+        core = raw.get(HOMEASSISTANT_DOMAIN, {}) or {}
+        packages = core.get(CONF_PACKAGES, {}) or {}
+    except AttributeError:
+        LOG.debug("Restart Hooks: homeassistant section is not a mapping")
         return None
-    return {str(key) for key in section}
+    if not isinstance(packages, dict):
+        LOG.debug("Restart Hooks: packages section is not a mapping")
+        return None
+    for package in packages.values():
+        if isinstance(package, dict):
+            keys |= _script_section_keys(package)
+    flagged: list[tuple[str, str | None, str]] = []
+
+    def _flag_package_error(
+        _hass: HomeAssistant,
+        pack_name: str,
+        comp_name: str | None,
+        _config: dict,
+        message: str,
+    ) -> None:
+        flagged.append((pack_name, comp_name, message))
+
+    try:
+        await merge_packages_config(
+            hass, raw, packages, _log_pkg_error=_flag_package_error
+        )
+    except Exception:  # noqa: BLE001 - any merge failure means uncertain
+        LOG.debug("Restart Hooks: package merge failed")
+        return None
+    if flagged:
+        LOG.debug(
+            "Restart Hooks: %d package error(s), treating config as uncertain",
+            len(flagged),
+        )
+        return None
+    return keys
 
 
 def _resolve_hook(hass: HomeAssistant, ref: str) -> tuple[str, str, str | None]:
@@ -213,10 +284,13 @@ def classify_hook_ref(
     ``"ok"`` so the failure is kept, not pruned. Only positive proof
     deletes: ``script_keys`` (raw ``script:`` keys from
     :func:`_async_script_config_keys`) is not None and the entry's
-    ``unique_id`` is absent from it. Dispatching a transient hook records an
-    error and keeps the failure; only a later success clears it. At shutdown
-    no keys are passed, so a missing service is always skip-and-keep there:
-    no pruning, no config read.
+    ``unique_id`` is absent from it. Keys cover every script section of the
+    main config and of every package (labeled ``script <label>`` sections
+    included); a package load or merge error makes the whole read uncertain
+    instead. Dispatching a transient hook records an error and keeps the
+    failure; only a later success clears it. At shutdown no keys are passed,
+    so a missing service is always skip-and-keep there: no pruning, no
+    config read.
     """
     registry = er.async_get(hass)
     entity_id = er.async_resolve_entity_id(registry, ref)
