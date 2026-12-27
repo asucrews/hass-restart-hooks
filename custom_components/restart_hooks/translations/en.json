@@ -29,7 +29,6 @@
   "issues": {
     "pre_hook_failed": {
       "title": "Pre-restart hook failed",
-      "description": "The pre-restart script {script} failed ({error}) during the shutdown at {when}. The restart still happened. Fix the script; the issue clears after its next successful run.",
       "fix_flow": {
         "step": {
           "confirm": {
@@ -44,7 +43,6 @@
     },
     "post_hook_failed": {
       "title": "Post-startup hook failed",
-      "description": "The post-startup script {script} failed ({error}) at {when}. Fix the script; the issue clears after its next successful run.",
       "fix_flow": {
         "step": {
           "confirm": {
