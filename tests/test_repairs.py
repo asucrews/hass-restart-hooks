@@ -1,0 +1,162 @@
+"""Fix-flow tests: clearing a hook-failure warning (D20, V7)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from homeassistant import data_entry_flow
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.restart_hooks import _owner
+from custom_components.restart_hooks.const import (
+    CONF_POST_SCRIPTS,
+    CONF_PRE_SCRIPTS,
+    DOMAIN,
+)
+from custom_components.restart_hooks.store import RestartHooksStore, ShutdownMarker
+
+
+async def _setup_entry(
+    hass: HomeAssistant,
+    options: dict[str, Any] | None = None,
+    marker: ShutdownMarker | None = None,
+) -> MockConfigEntry:
+    if marker is not None:
+        await RestartHooksStore(hass).async_save(marker)
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=options or {})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+async def _await_startup_task(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """Wait for the entry's startup background task, if any."""
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    if data.startup_task is not None:
+        await asyncio.wait_for(data.startup_task, 30)
+    await hass.async_block_till_done()
+
+
+def _failure(script: str, error: str = "timeout") -> dict[str, Any]:
+    return {
+        "script": script,
+        "status": "timeout",
+        "error": error,
+        "at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+async def _seed_failure(hass: HomeAssistant) -> tuple[MockConfigEntry, str]:
+    """Seed one pre+post failure for a registry-only script and start up."""
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "script", "script", "cleanup", suggested_object_id="cleanup"
+    )
+    ref = created.id
+    marker = ShutdownMarker(
+        phase="clean",
+        at="2026-01-01T00:00:00+00:00",
+        version="2026.10.4",
+        boot_timestamp="boot-1",
+        outstanding={
+            f"pre:{ref}": _failure("script.cleanup"),
+            f"post:{ref}": _failure("script.cleanup"),
+        },
+    )
+    entry = await _setup_entry(
+        hass,
+        options={CONF_PRE_SCRIPTS: [ref], CONF_POST_SCRIPTS: [ref]},
+        marker=marker,
+    )
+    await hass.async_start()
+    await _await_startup_task(hass, entry)
+    assert (DOMAIN, f"pre_{ref}") in ir.async_get(hass).issues
+    assert (DOMAIN, f"post_{ref}") in ir.async_get(hass).issues
+    return entry, ref
+
+
+async def _flow_manager(hass: HomeAssistant):
+    assert await async_setup_component(hass, "repairs", {})
+    await hass.async_block_till_done()
+    return hass.data["repairs"]["flow_manager"]
+
+
+async def test_fix_flow_clears_failure_and_issue(hass: HomeAssistant) -> None:
+    """V7: confirming clears the hook's stored failure and drops the issue."""
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+    assert result["step_id"] == "confirm"
+
+    result = await manager.async_configure(result["flow_id"], {})
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+
+    assert f"pre:{ref}" not in entry.runtime_data.outstanding
+    # The post failure for the same script is untouched.
+    assert f"post:{ref}" in entry.runtime_data.outstanding
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert f"pre:{ref}" not in stored.outstanding
+    assert f"post:{ref}" in stored.outstanding
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
+
+
+async def test_fix_flow_missing_entry_aborts(hass: HomeAssistant) -> None:
+    """V7: when the failure is already gone the flow aborts, not errors."""
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    # The failure gets cleared elsewhere (e.g. a successful run) while the
+    # issue still exists: drop it from runtime and store directly.
+    entry.runtime_data.outstanding.pop(f"pre:{ref}")
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    stored.outstanding.pop(f"pre:{ref}")
+    await RestartHooksStore(hass).async_save(stored)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "already_fixed"
+    # The stale issue is cleaned up as part of the abort.
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
+
+
+async def test_fix_flow_serialized_with_save(hass: HomeAssistant) -> None:
+    """V7: confirming while a Store save holds the lock waits for it."""
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    owner = _owner(hass)
+    await owner.lock.acquire()
+    try:
+        task = asyncio.ensure_future(
+            manager.async_configure(result["flow_id"], {})
+        )
+        await asyncio.sleep(0.5)
+        assert not task.done()
+    finally:
+        owner.lock.release()
+    result = await task
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert f"pre:{ref}" not in entry.runtime_data.outstanding
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert f"pre:{ref}" not in stored.outstanding
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
