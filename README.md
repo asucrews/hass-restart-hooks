@@ -9,8 +9,8 @@ raises a Repairs issue so it gets fixed.
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/custom-components/hacs)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.apache.org/licenses/Apache-2.0)
 
-Status: in development, not yet released. See
-[CHANGELOG.md](CHANGELOG.md) for progress.
+Status: released (install the current release via HACS). See
+[CHANGELOG.md](CHANGELOG.md) for history.
 
 ## How it works
 
@@ -54,7 +54,7 @@ Status: in development, not yet released. See
   ```yaml
   alias: Example pre hook
   sequence:
-    - service: light.turn_on
+    - action: light.turn_on
       target:
         entity_id: light.porch
     - variables:
@@ -67,7 +67,7 @@ Status: in development, not yet released. See
   ```yaml
   alias: Example post hook
   sequence:
-    - service: notify.persistent_notification
+    - action: notify.persistent_notification
       data:
         message: "Started, reason: {{ reason }}, clean: {{ clean }}"
     - variables:

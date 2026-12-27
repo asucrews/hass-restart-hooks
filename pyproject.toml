@@ -1,6 +1,6 @@
 [project]
 name = "hass-restart-hooks"
-version = "0.1.0"
+version = "0.1.1"
 description = "Run scripts before shutdown/restart and after startup for Home Assistant"
 readme = "README.md"
 license = "Apache-2.0"
