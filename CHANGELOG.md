@@ -36,3 +36,15 @@ First release.
   as an entry background task so unload and removal cancel it, stops early
   once a shutdown starts, and overlapping shutdowns share one pre-hook run;
   hook-level cancellation is recorded without stopping the other hooks.
+- Review round 2: `ok` must be exactly `True` (`"false"`, `"0"`, `"unknown"`,
+  `1` never confirm and never clear a failure); a hook that names a missing
+  script records an error instead of a false `already_running`; timed-out or
+  cut hooks get `script.turn_off` so queued and running runs are cleared;
+  issue ids use the stable registry id (renames keep the issue, old
+  entity-id-based issues are swept); failures for unconfigured or deleted
+  scripts are pruned at startup; a shutdown that begins before STARTED runs
+  no startup work; a second stop during a pre hook awaits the first job's
+  bounded run; a reload interrupting startup reschedules only unfinished
+  hooks; the Store persists after each completed post hook and an interrupted
+  post hook records `no_confirmation`; storage v1 markers migrate to v2;
+  the options form shows entity ids while storing registry ids.

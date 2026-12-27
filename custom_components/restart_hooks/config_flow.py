@@ -74,6 +74,20 @@ def _registry_ids(
     return data
 
 
+def _entity_ids(hass: HomeAssistant, refs: list[str]) -> list[str]:
+    """Map stored refs back to current entity ids for the form defaults.
+
+    The options hold registry ids (D15); the entity selector shows entity
+    ids, so the form converts back. Unknown refs are kept as-is.
+    """
+    registry = er.async_get(hass)
+    current: list[str] = []
+    for ref in refs:
+        entity_id = er.async_resolve_entity_id(registry, ref)
+        current.append(entity_id if entity_id is not None else ref)
+    return current
+
+
 class RestartHooksOptionsFlow(OptionsFlow):
     """Options flow: ordered pre/post hook scripts and timeouts."""
 
@@ -88,13 +102,17 @@ class RestartHooksOptionsFlow(OptionsFlow):
             {
                 vol.Optional(
                     CONF_PRE_SCRIPTS,
-                    default=list(options.get(CONF_PRE_SCRIPTS, [])),
+                    default=_entity_ids(
+                        self.hass, list(options.get(CONF_PRE_SCRIPTS, []))
+                    ),
                 ): EntitySelector(
                     EntitySelectorConfig(domain="script", multiple=True)
                 ),
                 vol.Optional(
                     CONF_POST_SCRIPTS,
-                    default=list(options.get(CONF_POST_SCRIPTS, [])),
+                    default=_entity_ids(
+                        self.hass, list(options.get(CONF_POST_SCRIPTS, []))
+                    ),
                 ): EntitySelector(
                     EntitySelectorConfig(domain="script", multiple=True)
                 ),

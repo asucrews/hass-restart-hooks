@@ -85,6 +85,46 @@ async def test_options_flow_accepts_empty_hooks(hass: HomeAssistant) -> None:
     assert result["data"][CONF_POST_SCRIPTS] == []
 
 
+def _form_defaults(result: dict[str, Any], key: str) -> Any:
+    """Return the default shown for one options-form field."""
+    import voluptuous as vol
+
+    for field_key in result["data_schema"].schema:
+        if isinstance(field_key, vol.Optional) and field_key.schema == key:
+            default = field_key.default
+            return default() if callable(default) else default
+    raise AssertionError(f"no field for {key}")
+
+
+async def test_options_form_shows_entity_ids(hass: HomeAssistant) -> None:
+    """N3: the form converts stored registry ids back to entity ids."""
+    assert await async_setup_component(
+        hass,
+        "script",
+        {"script": {"probe_one": {"sequence": [{"delay": {"seconds": 1}}]}}},
+    )
+    await hass.async_block_till_done()
+    registry_id = er.async_get(hass).async_get("script.probe_one").id
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options={CONF_PRE_SCRIPTS: [registry_id]},
+        unique_id=DOMAIN,
+        title="Restart Hooks",
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "form"
+    assert _form_defaults(result, CONF_PRE_SCRIPTS) == ["script.probe_one"]
+    # Saving converts back to registry ids (round trip).
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={CONF_PRE_SCRIPTS: ["script.probe_one"]},
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_PRE_SCRIPTS] == [registry_id]
+
+
 async def test_options_flow_stores_registry_ids(hass: HomeAssistant) -> None:
     """D15: selected scripts are stored by entity registry id, not entity id."""
     assert await async_setup_component(

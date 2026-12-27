@@ -24,19 +24,30 @@ Status: in development, not yet released. See
   top of that, a hard 14 s deadline measured from the shutdown job's start
   bounds the whole run including cancellation cleanup, so the job always
   returns by about 15 s; a hook still in flight then is cancelled and recorded
-  as `no_confirmation`. Stage 1 performs no storage write at all: the only
-  shutdown write is the `clean` marker saved at `EVENT_HOMEASSISTANT_FINAL_WRITE`,
-  so a crash, kill, or power loss before that always reads back as unclean. A
-  hook that fails or overruns its timeout is cancelled, recorded, and the next
-  hook still runs. A hook whose script is already running when its turn comes
-  (single-mode script started elsewhere) is recorded as `already_running` and
-  raises a Repairs issue; it does not wait. Keep hook scripts short and give
-  them `max_runs` or parallel mode if anything else may trigger them.
+  as `no_confirmation`. A second overlapping shutdown does not start another
+  run: it awaits the first job's bounded run and then returns. Stage 1
+  performs no storage write at all: the only shutdown write is the `clean`
+  marker saved at `EVENT_HOMEASSISTANT_FINAL_WRITE`, so a crash, kill, or
+  power loss before that always reads back as unclean. A hook that fails or
+  overruns its timeout is cancelled, recorded, and the next hook still runs.
+  A timed-out or cut hook's script gets `script.turn_off` afterwards (blocking,
+  short bounded wait) so queued and still-running runs are cleared and cannot
+  act later; any script mode is allowed. A hook whose script is already running
+  when its turn comes (single-mode script started elsewhere) is recorded as
+  `already_running` and raises a Repairs issue; it does not wait. Keep hook
+  scripts short and give them `max_runs` or parallel mode if anything else may
+  trigger them.
 - **Hook success contract**: a hook is `ok` only if the script call returns a
-  service response with `ok: true`. Anything else — no response, `ok` missing
-  or false, an aborted run, a wait that timed out, a run stopped mid-way — is
-  `no_confirmation`, which raises a Repairs issue just like a failure. So every
-  hook script must confirm, as its last step:
+  service response whose `ok` field is exactly `true`. `"false"`, `"0"`,
+  `"unknown"`, `1` and every other non-`true` value is `no_confirmation`, a
+  failure for Repairs that never clears an outstanding failure. Anything else
+  unconfirmed — no response, an aborted run, a wait that timed out, a run
+  stopped mid-way — is also `no_confirmation`; only an error, a timeout or an
+  already-running script keeps its own status. So every hook script must
+  confirm, as its last step. Do not hand important work off to `script.turn_on`
+  or other detached runs from a hook script: the integration only sees the
+  called script's own response, so work that continues elsewhere is invisible
+  to the confirmation contract:
 
   ```yaml
   alias: Example pre hook
@@ -82,15 +93,24 @@ Status: in development, not yet released. See
   `EVENT_HOMEASSISTANT_STARTED`, in order, each with its own timeout (default
   120 s). They receive `reason`, `clean` and `previous_version` as script
   variables. The `restart_hooks_started` event fires with the same data just
-  before they run, so automations can use it too. Reloading the integration
-  does not re-run the startup sequence: the last reason stands.
-- **Repairs issues**: one warning issue per failed hook (`pre_<script>` /
-  `post_<script>`), cleared only when that hook next succeeds. Outstanding
-  failures are kept in Home Assistant storage, not just in the issue registry
-  (integration issues do not survive a restart), so every startup re-raises
-  whatever is still open. Post-hook failures raise their issue as soon as that
-  hook ends. Plus one persistent issue after an unclean shutdown, which you
-  dismiss.
+  before they run, so automations can use it too. A shutdown that begins first
+  suppresses the whole startup sequence (no event, no post hooks). A reload
+  that interrupts the startup sequence reschedules only the unfinished work:
+  hooks that already completed this session are not re-run. A post hook
+  interrupted by the shutdown or an unload is recorded as `no_confirmation`.
+  Reloading the integration does not re-run the startup sequence: the last
+  reason stands.
+- **Repairs issues**: one warning issue per failed hook, cleared only when
+  that hook next succeeds. Issue ids use the stable entity registry id, so
+  renames keep the same issue and a later success clears it; leftovers from
+  earlier versions are removed at startup. Outstanding failures are kept in
+  Home Assistant storage, not just in the issue registry (integration issues
+  do not survive a restart), so every startup re-raises whatever is still
+  open. Failures for hooks that are no longer configured, or whose script no
+  longer exists, are dropped instead of re-raised. The Store also persists
+  after each completed post hook. Post-hook failures raise their issue as
+  soon as that hook ends. Plus one persistent issue after an unclean shutdown,
+  which you dismiss.
 
 ## Entities
 
