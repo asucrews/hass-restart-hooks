@@ -105,7 +105,10 @@ Status: released (install the current release via HACS). See
   integration does not re-run the startup sequence: the last
   reason stands.
 - **Repairs issues**: one warning issue per failed hook, cleared only when
-  that hook next succeeds. Issue ids use the stable entity registry id, so
+  that hook next succeeds — or when you clear it with the issue's fix flow,
+  which removes the stored failure. Fix flows are deliberately one-way:
+  clearing a warning deletes the stored failure, and it comes back only if
+  the hook fails again. Issue ids use the stable entity registry id, so
   renames keep the same issue and a later success clears it; leftovers from
   earlier versions are removed at startup. Outstanding failures are kept in
   Home Assistant storage, not just in the issue registry (integration issues
