@@ -592,7 +592,11 @@ def _dispatch_on_skip(
     """Return the skip handler: drop the failure and issue, log the reason."""
 
     def _on_skip(ref: str, reason: str) -> None:
-        drop_hook_failure(hass, data.outstanding, hook, ref, reason)
+        # Rebind (never mutate): the fix-flow restore tells a newer
+        # outcome apart from the map it popped from by object identity.
+        data.outstanding = drop_hook_failure(
+            hass, data.outstanding, hook, ref, reason
+        )
 
     return _on_skip
 
