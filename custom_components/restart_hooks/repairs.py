@@ -52,6 +52,16 @@ def _restore_popped(
       longer the one popped from, a newer outcome already replaced it and
       the restore is skipped.
     - setdefault never clobbers a re-failure recorded after the pop.
+
+    Known narrow case: an unrelated hook's outcome during the confirm
+    rebinds the map (still without this key), so the restore is skipped
+    even though nothing newer superseded this key. Runtime and the next
+    save then agree the failure is gone while the disk still holds it;
+    that save drops it from disk too, and the kept issue invites a retry
+    that finds nothing backing it and cleans up (already_fixed). A
+    restart converges as well, since integration issues do not persist.
+    Per-key restore would need outcome tracking on every writer path;
+    the whole-map check plus this convergence is the simpler rule.
     """
     for data, live, key, value in popped:
         if data.outstanding is live:
