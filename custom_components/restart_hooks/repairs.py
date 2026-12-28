@@ -240,6 +240,11 @@ class ClearHookWarningFlow(RepairsFlow):
                 # Removal won: it already dropped the issues, and any
                 # later write self-cleans.
                 return "already_fixed"
+            if newer:
+                # Phase 1 already saw a newer instance live: its own save
+                # persists it, so the disk pass has nothing to do. Keep
+                # the issue and let the retry converge.
+                return "failed_again"
             try:
                 await asyncio.wait_for(
                     owner.write_lock.acquire(), SAVE_DRAIN_TIMEOUT
