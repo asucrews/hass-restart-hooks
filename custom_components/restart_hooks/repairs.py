@@ -214,8 +214,14 @@ class ClearHookWarningFlow(RepairsFlow):
                 generation = owner.generation
                 try:
                     marker = await store.async_load()
-                except Exception:  # noqa: BLE001 - unreadable store, runtime only
-                    marker = None
+                except Exception:  # noqa: BLE001 - unreadable store
+                    LOG.warning(
+                        "Restart Hooks: could not load the stored marker; "
+                        "keeping the warning",
+                        exc_info=True,
+                    )
+                    _restore_popped(popped)
+                    return "store_error"
                 if marker is not None:
                     remaining = {}
                     for key, value in marker.outstanding.items():
@@ -233,10 +239,14 @@ class ClearHookWarningFlow(RepairsFlow):
                         new_marker = replace(marker, outstanding=remaining)
                         try:
                             await store.async_save(new_marker)
-                        except Exception:  # noqa: BLE001 - best effort
-                            LOG.exception(
-                                "Restart Hooks: could not save marker"
+                        except Exception:  # noqa: BLE001 - keep warning on write failure
+                            LOG.warning(
+                                "Restart Hooks: could not save the marker; "
+                                "keeping the warning",
+                                exc_info=True,
                             )
+                            _restore_popped(popped)
+                            return "store_error"
                 if owner.removed:
                     # Removal landed during the write: drop what was just
                     # written so nothing survives removal (P5).
@@ -297,5 +307,9 @@ class ClearHookWarningFlow(RepairsFlow):
             # The hook failed again while confirming: the newer failure
             # and its issue stay.
             return self.async_abort(reason="failed_again")
+        if status == "store_error":
+            # The stored marker could not be read or updated: the popped
+            # failure was restored and the issue stays for a retry.
+            return self.async_abort(reason="store_error")
         ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
         return self.async_abort(reason="already_fixed")

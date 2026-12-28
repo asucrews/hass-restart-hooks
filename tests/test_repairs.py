@@ -197,6 +197,65 @@ async def test_fix_flow_keeps_newer_failure_same_key(
     assert stored.outstanding[f"pre:{ref}"]["at"] == new_at
 
 
+async def test_fix_flow_save_failure_keeps_warning(
+    hass: HomeAssistant,
+) -> None:
+    """A failing Store write aborts instead of reporting a false clear.
+
+    Runtime is restored, the issue stays, and the disk still holds the
+    failure for the retry.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    async def boom(self, marker):  # noqa: ANN001, ANN202, ARG001, ARG002
+        raise OSError("disk full (test)")
+
+    with patch.object(RestartHooksStore, "async_save", boom):
+        result = await asyncio.wait_for(
+            manager.async_configure(result["flow_id"], {}), 30
+        )
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "store_error"
+    assert (DOMAIN, issue_id) in ir.async_get(hass).issues
+    assert f"pre:{ref}" in entry.runtime_data.outstanding
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert f"pre:{ref}" in stored.outstanding
+
+
+async def test_fix_flow_load_failure_keeps_warning(
+    hass: HomeAssistant,
+) -> None:
+    """An unreadable Store aborts instead of reporting a false clear."""
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+    orig_load = RestartHooksStore.async_load
+
+    async def boom(self):  # noqa: ANN001, ANN202, ARG001
+        raise OSError("read error (test)")
+
+    with patch.object(RestartHooksStore, "async_load", boom):
+        result = await asyncio.wait_for(
+            manager.async_configure(result["flow_id"], {}), 30
+        )
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "store_error"
+    assert (DOMAIN, issue_id) in ir.async_get(hass).issues
+    assert f"pre:{ref}" in entry.runtime_data.outstanding
+    stored = await orig_load(RestartHooksStore(hass))
+    assert stored is not None
+    assert f"pre:{ref}" in stored.outstanding
+
+
 async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
     """Item 1: a save racing the confirm neither resurrects nor loses.
 

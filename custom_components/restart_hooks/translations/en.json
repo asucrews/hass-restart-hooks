@@ -39,7 +39,8 @@
         "abort": {
           "already_fixed": "This failure was already cleared.",
           "busy": "Restart Hooks is busy (startup or shutdown in progress). Try again in a moment.",
-          "failed_again": "The hook failed again while confirming; the newer failure and its warning were kept."
+          "failed_again": "The hook failed again while confirming; the newer failure and its warning were kept.",
+          "store_error": "Could not update the stored failures; the warning was kept. Try again."
         }
       }
     },
@@ -55,7 +56,8 @@
         "abort": {
           "already_fixed": "This failure was already cleared.",
           "busy": "Restart Hooks is busy (startup or shutdown in progress). Try again in a moment.",
-          "failed_again": "The hook failed again while confirming; the newer failure and its warning were kept."
+          "failed_again": "The hook failed again while confirming; the newer failure and its warning were kept.",
+          "store_error": "Could not update the stored failures; the warning was kept. Try again."
         }
       }
     },
