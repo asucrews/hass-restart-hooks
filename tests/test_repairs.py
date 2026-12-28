@@ -110,7 +110,9 @@ async def test_fix_flow_clears_failure_and_issue(hass: HomeAssistant) -> None:
     assert result["type"] is data_entry_flow.FlowResultType.FORM
     assert result["step_id"] == "confirm"
 
-    result = await manager.async_configure(result["flow_id"], {})
+    result = await asyncio.wait_for(
+        manager.async_configure(result["flow_id"], {}), 30
+    )
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
 
     assert f"pre:{ref}" not in entry.runtime_data.outstanding
@@ -181,7 +183,7 @@ async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
         await asyncio.sleep(0.1)
     finally:
         owner.lock.release()
-    flow_result = await flow
+    flow_result = await asyncio.wait_for(flow, 60)
     await save
 
     assert flow_result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
@@ -212,7 +214,9 @@ async def test_fix_flow_clears_session_record_after_unload(
 
     result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
     assert result["type"] is data_entry_flow.FlowResultType.FORM
-    result = await manager.async_configure(result["flow_id"], {})
+    result = await asyncio.wait_for(
+        manager.async_configure(result["flow_id"], {}), 30
+    )
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
 
     record = hass.data.get(DOMAIN)
@@ -320,7 +324,9 @@ async def test_fix_flow_busy_when_lock_held(hass: HomeAssistant) -> None:
     owner = _owner(hass)
     await owner.lock.acquire()
     try:
-        result = await manager.async_configure(result["flow_id"], {})
+        result = await asyncio.wait_for(
+            manager.async_configure(result["flow_id"], {}), 30
+        )
     finally:
         owner.lock.release()
 
@@ -429,7 +435,7 @@ async def test_fix_flow_serialized_with_save(hass: HomeAssistant) -> None:
         assert not task.done()
     finally:
         owner.lock.release()
-    result = await task
+    result = await asyncio.wait_for(task, 30)
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
     assert f"pre:{ref}" not in entry.runtime_data.outstanding
     stored = await RestartHooksStore(hass).async_load()
