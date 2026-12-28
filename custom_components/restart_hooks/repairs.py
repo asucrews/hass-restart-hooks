@@ -77,6 +77,48 @@ class ClearHookWarningFlow(RepairsFlow):
     def __init__(self, issue_id: str) -> None:
         """Initialize."""
         self._issue_id = issue_id
+        self._instance_at: str | None = None
+
+    def _is_same_instance(self, value: Any) -> bool:
+        """Whether a failure value is the instance this flow was opened for.
+
+        Instances are told apart by their ``at`` timestamp. A flow opened
+        without a determinable instance (None) matches anything, preserving
+        the old key-only behavior.
+        """
+        if self._instance_at is None:
+            return True
+        at = value.get("at") if isinstance(value, dict) else None
+        return at == self._instance_at
+
+    async def _capture_instance(self) -> None:
+        """Record the ``at`` of the failure this flow was opened for.
+
+        Read live first, then the stored marker, then the issue's own
+        ``when`` placeholder. A hook that fails again between this capture
+        and the confirm carries a different ``at`` and is kept, not wiped.
+        """
+        hass = self.hass
+        for data in _live_data_objects(hass):
+            for key, value in data.outstanding.items():
+                if _backs_issue(hass, key, self.issue_id):
+                    at = value.get("at") if isinstance(value, dict) else None
+                    self._instance_at = at if isinstance(at, str) else None
+                    return
+        try:
+            marker = await RestartHooksStore(hass).async_load()
+        except Exception:  # noqa: BLE001 - fall back to placeholders
+            marker = None
+        if marker is not None:
+            for key, value in marker.outstanding.items():
+                if _backs_issue(hass, key, self.issue_id):
+                    at = value.get("at") if isinstance(value, dict) else None
+                    self._instance_at = at if isinstance(at, str) else None
+                    return
+        issue = ir.async_get(hass).async_get_issue(DOMAIN, self.issue_id)
+        placeholders = issue.translation_placeholders if issue else None
+        when = (placeholders or {}).get("when")
+        self._instance_at = when if isinstance(when, str) and when != "unknown" else None
 
     async def _backed_by_failure(self) -> bool:
         """Whether the issue's failure is still outstanding (runtime or store)."""
@@ -100,9 +142,13 @@ class ClearHookWarningFlow(RepairsFlow):
         """Remove the issue's failure from runtime and store.
 
         Returns "cleared" when the failure is gone, "already_fixed" when
-        nothing backed the issue any more, or "busy" when the lifecycle
-        lock was held and the confirm should be retried. Ordered against
-        concurrent Store saves in two halves:
+        nothing backed the issue any more, "failed_again" when the hook
+        failed again after this flow opened (the newer instance and its
+        issue are kept), or "busy" when the lifecycle lock was held and
+        the confirm should be retried. Clearing is instance-checked: only
+        the failure instance captured at flow init (by its ``at``
+        timestamp) is removed; a newer instance is never wiped.
+        Ordered against concurrent Store saves in two halves:
 
         1. Pop the key from every live copy, then drain in-flight writes
            WITHOUT holding the lock: a queued write needs the lock for
@@ -120,6 +166,7 @@ class ClearHookWarningFlow(RepairsFlow):
         hass = self.hass
         store = RestartHooksStore(hass)
         cleared = False
+        newer = False
         popped: list[tuple[RestartHooksData, str, Any]] = []
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (_held, locked):
             if not locked:
@@ -127,11 +174,16 @@ class ClearHookWarningFlow(RepairsFlow):
                 # abort and let the user retry rather than race it.
                 return "busy"
             for data in _live_data_objects(hass):
-                for key in [
-                    key
-                    for key in data.outstanding
+                for key, value in [
+                    (key, value)
+                    for key, value in data.outstanding.items()
                     if _backs_issue(hass, key, self.issue_id)
                 ]:
+                    if not self._is_same_instance(value):
+                        # The hook failed again after this flow opened: a
+                        # newer instance is live. Leave it alone.
+                        newer = True
+                        continue
                     popped.append((data, key, data.outstanding.pop(key)))
                     cleared = True
         owner = _owner(hass)
@@ -165,13 +217,19 @@ class ClearHookWarningFlow(RepairsFlow):
                 except Exception:  # noqa: BLE001 - unreadable store, runtime only
                     marker = None
                 if marker is not None:
-                    remaining = {
-                        key: value
-                        for key, value in marker.outstanding.items()
-                        if not _backs_issue(hass, key, self.issue_id)
-                    }
-                    if len(remaining) != len(marker.outstanding):
+                    remaining = {}
+                    for key, value in marker.outstanding.items():
+                        if not _backs_issue(hass, key, self.issue_id):
+                            remaining[key] = value
+                            continue
+                        if not self._is_same_instance(value):
+                            # Same newer failure on disk: keep it and the
+                            # issue, even if the live copy was cleared.
+                            newer = True
+                            remaining[key] = value
+                            continue
                         cleared = True
+                    if len(remaining) != len(marker.outstanding):
                         new_marker = replace(marker, outstanding=remaining)
                         try:
                             await store.async_save(new_marker)
@@ -189,6 +247,11 @@ class ClearHookWarningFlow(RepairsFlow):
                     return "already_fixed"
             finally:
                 owner.write_lock.release()
+        if newer:
+            # A newer failure for the same hook is live or stored: keep it
+            # and its issue. The popped old instance stays out (setdefault
+            # would skip it anyway while the new one is present).
+            return "failed_again"
         if cleared:
             return "cleared"
         return "already_fixed"
@@ -213,6 +276,7 @@ class ClearHookWarningFlow(RepairsFlow):
             # issue instead of confirming a no-op.
             ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return self.async_abort(reason="already_fixed")
+        await self._capture_instance()
         return await self._async_show_confirm()
 
     async def async_step_confirm(
@@ -229,5 +293,9 @@ class ClearHookWarningFlow(RepairsFlow):
             # Keep the issue so the user can retry once the lifecycle
             # lock is free.
             return self.async_abort(reason="busy")
+        if status == "failed_again":
+            # The hook failed again while confirming: the newer failure
+            # and its issue stay.
+            return self.async_abort(reason="failed_again")
         ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
         return self.async_abort(reason="already_fixed")

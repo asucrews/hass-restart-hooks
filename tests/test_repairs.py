@@ -146,6 +146,57 @@ async def test_fix_flow_missing_entry_aborts(hass: HomeAssistant) -> None:
     assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
 
 
+async def test_fix_flow_keeps_newer_failure_same_key(
+    hass: HomeAssistant,
+) -> None:
+    """A re-failure during the confirm is kept, never wiped.
+
+    The flow captured the old instance at init; a newer instance of the
+    same hook (different ``at``) landing before the confirm must keep its
+    failure and its issue: abort ``failed_again``, no disk write.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    new_at = "2026-02-02T00:00:00+00:00"
+    owner = _owner(hass)
+    await owner.lock.acquire()
+    flow = asyncio.ensure_future(manager.async_configure(result["flow_id"], {}))
+    try:
+        await asyncio.sleep(0.05)  # flow queues at the first hold
+        # Same hook fails again: newer instance, persisted at once.
+        new_val = {**_failure("script.cleanup"), "at": new_at}
+        entry.runtime_data.outstanding[f"pre:{ref}"] = new_val
+        data = entry.runtime_data
+        save = asyncio.ensure_future(
+            _store_save(
+                hass,
+                data.store,
+                _shutdown_marker(
+                    "running", dt_util.utcnow(), [], [],
+                    dict(data.outstanding), None,
+                ),
+            )
+        )
+        await asyncio.sleep(0.05)  # save queues at the gate behind the flow
+    finally:
+        owner.lock.release()
+    flow_result = await asyncio.wait_for(flow, 30)
+    await save
+
+    assert flow_result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert flow_result["reason"] == "failed_again"
+    assert (DOMAIN, issue_id) in ir.async_get(hass).issues
+    assert entry.runtime_data.outstanding[f"pre:{ref}"]["at"] == new_at
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.outstanding[f"pre:{ref}"]["at"] == new_at
+
+
 async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
     """Item 1: a save racing the confirm neither resurrects nor loses.
 
