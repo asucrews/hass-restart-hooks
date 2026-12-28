@@ -126,6 +126,12 @@ Status: released (install the current release via HACS). See
   which you dismiss. The deletion proof re-runs Home Assistant's own package
   merge on the event loop to detect invalid packages; that merge can load
   integrations and their requirements, just as it does at every startup.
+- **Limits**: a hook that disables, unloads or removes the Restart Hooks
+  integration stops the run there — later hooks in that run are skipped
+  (logged, never run), since their dispatcher is gone with the entry.
+  Disabling or removing the integration mid-run is unusual; this just
+  documents what happens. (Calling restart/stop from a hook is a separate,
+  always-wrong case — see Configuration.)
 
 ## Entities
 
