@@ -211,7 +211,14 @@ class ClearHookWarningFlow(RepairsFlow):
             task for task in list(owner.inflight_writes) if not task.done()
         ]
         if pending:
-            await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
+            _done, not_done = await asyncio.wait(
+                set(pending), timeout=SAVE_DRAIN_TIMEOUT
+            )
+            if not_done:
+                # A save is still in flight after a bounded wait: abort
+                # rather than load past it. The outer finally restores the
+                # pop and the kept issue invites a retry.
+                return "busy"
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (owner, locked):
             if not locked:
                 # The outer finally restores the pop so runtime, disk and
