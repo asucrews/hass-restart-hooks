@@ -214,6 +214,7 @@ async def test_unclean_issue_is_persistent(hass: HomeAssistant) -> None:
     assert issue is not None
     assert issue.severity is ir.IssueSeverity.WARNING
     assert issue.is_persistent
+    assert not issue.is_fixable
 
 
 async def test_sweep_keeps_just_raised_entity_id_issue(
