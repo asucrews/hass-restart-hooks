@@ -36,6 +36,17 @@ def _backs_issue(hass: HomeAssistant, key: str, issue_id: str) -> bool:
     return hook in ("pre", "post") and hook_issue_id(hass, hook, ref) == issue_id
 
 
+def _restore_popped(popped: list[tuple[RestartHooksData, str, Any]]) -> None:
+    """Put back failures popped for a confirm that did not go through.
+
+    A busy abort must leave runtime exactly as it found it: a later save
+    built from runtime would otherwise drop a failure the disk (and the
+    kept issue) still reports. setdefault keeps a newer concurrent value.
+    """
+    for data, key, value in popped:
+        data.outstanding.setdefault(key, value)
+
+
 def _live_data_objects(hass: HomeAssistant) -> list[RestartHooksData]:
     """Every runtime-data object that can hold outstanding failures.
 
@@ -91,23 +102,25 @@ class ClearHookWarningFlow(RepairsFlow):
         Returns "cleared" when the failure is gone, "already_fixed" when
         nothing backed the issue any more, or "busy" when the lifecycle
         lock was held and the confirm should be retried. Ordered against
-        concurrent Store saves:
+        concurrent Store saves in two halves:
 
-        1. Pop the key from every live copy first: any marker built
-           after this instant cannot carry the cleared key back.
-        2. Drain in-flight writes WITHOUT holding the lock: a queued
-           write needs the lock for its gate to land, so holding the
-           lock across the drain would starve exactly the writes being
-           waited for. Afterwards every save dispatched before the pop
-           has landed.
-        3. Load, modify and save under ONE lock hold with a direct
-           Store write (a tracked task would gate-wait on the lock this
-           holds). The removed/generation guards mirror _write_marker,
+        1. Pop the key from every live copy, then drain in-flight writes
+           WITHOUT holding the lock: a queued write needs the lock for
+           its gate to land, so holding the lock across the drain would
+           starve exactly the writes being waited for. Afterwards every
+           save dispatched before the pop has landed — a pre-pop snapshot
+           can no longer surface after the flow's save.
+        2. Load, modify and save atomically under the lifecycle lock plus
+           write_lock (always in that order, never the reverse), with a
+           direct Store write: a tracked task would gate-wait on the lock
+           this holds. No post-pop save can land between the load and the
+           save. The removed/generation guards mirror _write_marker,
            including self-cleanup when removal won the race.
         """
         hass = self.hass
         store = RestartHooksStore(hass)
         cleared = False
+        popped: list[tuple[RestartHooksData, str, Any]] = []
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (_held, locked):
             if not locked:
                 # The lifecycle is busy (startup or shutdown in progress):
@@ -119,7 +132,7 @@ class ClearHookWarningFlow(RepairsFlow):
                     for key in data.outstanding
                     if _backs_issue(hass, key, self.issue_id)
                 ]:
-                    data.outstanding.pop(key, None)
+                    popped.append((data, key, data.outstanding.pop(key)))
                     cleared = True
         owner = _owner(hass)
         pending = [
@@ -129,40 +142,53 @@ class ClearHookWarningFlow(RepairsFlow):
             await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (owner, locked):
             if not locked:
-                # Same as above: the runtime pop already happened, but the
-                # disk still holds the failure, so the issue stays and a
-                # retry converges.
+                # The runtime pop already happened, but the disk still
+                # holds the failure: restore the pop so runtime, disk and
+                # the kept issue agree, and a retry converges.
+                _restore_popped(popped)
                 return "busy"
             if _owner(hass) is not owner or owner.removed:
                 # Removal won: it already dropped the issues, and any
                 # later write self-cleans.
                 return "already_fixed"
-            generation = owner.generation
             try:
-                marker = await store.async_load()
-            except Exception:  # noqa: BLE001 - unreadable store, runtime only
-                marker = None
-            if marker is not None:
-                remaining = {
-                    key: value
-                    for key, value in marker.outstanding.items()
-                    if not _backs_issue(hass, key, self.issue_id)
-                }
-                if len(remaining) != len(marker.outstanding):
-                    cleared = True
-                    new_marker = replace(marker, outstanding=remaining)
-                    try:
-                        await store.async_save(new_marker)
-                    except Exception:  # noqa: BLE001 - best effort
-                        LOG.exception("Restart Hooks: could not save marker")
-            if owner.removed:
-                # Removal landed during the write: drop what was just
-                # written so nothing survives removal (P5).
-                with suppress(Exception):
-                    await store.async_remove()
-                return "already_fixed"
-            if _owner(hass) is not owner or owner.generation != generation:
-                return "already_fixed"
+                await asyncio.wait_for(
+                    owner.write_lock.acquire(), SAVE_DRAIN_TIMEOUT
+                )
+            except TimeoutError:
+                _restore_popped(popped)
+                return "busy"
+            try:
+                generation = owner.generation
+                try:
+                    marker = await store.async_load()
+                except Exception:  # noqa: BLE001 - unreadable store, runtime only
+                    marker = None
+                if marker is not None:
+                    remaining = {
+                        key: value
+                        for key, value in marker.outstanding.items()
+                        if not _backs_issue(hass, key, self.issue_id)
+                    }
+                    if len(remaining) != len(marker.outstanding):
+                        cleared = True
+                        new_marker = replace(marker, outstanding=remaining)
+                        try:
+                            await store.async_save(new_marker)
+                        except Exception:  # noqa: BLE001 - best effort
+                            LOG.exception(
+                                "Restart Hooks: could not save marker"
+                            )
+                if owner.removed:
+                    # Removal landed during the write: drop what was just
+                    # written so nothing survives removal (P5).
+                    with suppress(Exception):
+                        await store.async_remove()
+                    return "already_fixed"
+                if _owner(hass) is not owner or owner.generation != generation:
+                    return "already_fixed"
+            finally:
+                owner.write_lock.release()
         if cleared:
             return "cleared"
         return "already_fixed"

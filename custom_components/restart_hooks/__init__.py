@@ -88,6 +88,13 @@ class _LifecycleOwner:
     """
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Serializes actual disk writes (Store.async_save) against the fix
+    # flow's load → modify → save, so a save landing between the flow's
+    # load and save can neither clobber the flow nor be clobbered by it.
+    # Lock order is always lifecycle lock → write_lock, never the reverse:
+    # _write_marker takes them sequentially (gate released before the
+    # save), never nested.
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Set while the Stage 1 shutdown job runs its bounded pre-hook run, so
     # a second overlapping stop awaits the same run instead of starting
     # another one (B2). Also the integration's own "a shutdown is in
@@ -510,7 +517,10 @@ async def _write_marker(
         if owner.removed:
             return
     try:
-        await store.async_save(marker)
+        # Serialized against the fix flow's load → modify → save under
+        # write_lock (never nested with the lifecycle lock).
+        async with owner.write_lock:
+            await store.async_save(marker)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 - one bad write never fails shutdown

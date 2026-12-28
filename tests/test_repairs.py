@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from homeassistant import data_entry_flow
 from homeassistant.core import HomeAssistant
@@ -263,6 +264,86 @@ async def test_fix_flow_busy_when_lock_held(hass: HomeAssistant) -> None:
     assert result["reason"] == "busy"
     assert (DOMAIN, issue_id) in ir.async_get(hass).issues
     assert f"pre:{ref}" in entry.runtime_data.outstanding
+
+
+async def test_fix_flow_window_between_load_and_save(hass: HomeAssistant) -> None:
+    """A save landing between the flow's load and save must not be lost.
+
+    A is a pre-pop save held back so the drain waits for it; W is a
+    post-pop save (clean, with a new failure) released while the flow is
+    between load and save. Without write_lock the flow saves a stale
+    copy over W (disk ends without the new failure); with it the flow
+    loads after W and has nothing stale to write.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    data = entry.runtime_data
+    gates = {"running": asyncio.Event(), "clean": asyncio.Event()}
+    landed = asyncio.Event()
+    orig_save = RestartHooksStore.async_save
+
+    async def save(self, marker):
+        if self is data.store:
+            await gates[marker.phase].wait()
+            await orig_save(self, marker)
+            if marker.phase == "clean":
+                landed.set()
+        else:
+            # The flow's own write: wait until W has landed, forcing the
+            # stale-read order on code without write_lock.
+            await landed.wait()
+            await orig_save(self, marker)
+
+    def dispatch(phase, outstanding):
+        return asyncio.ensure_future(
+            _store_save(
+                hass,
+                data.store,
+                _shutdown_marker(
+                    phase, dt_util.utcnow(), [], [], outstanding, None
+                ),
+            )
+        )
+
+    with patch.object(RestartHooksStore, "async_save", save):
+        dispatch("running", dict(data.outstanding))
+        await asyncio.sleep(0.05)
+        flow = asyncio.ensure_future(
+            manager.async_configure(result["flow_id"], {})
+        )
+        # The pop happens in the flow's first lock hold, synchronously
+        # followed by the drain snapshot: once the pop is visible, the
+        # snapshot is taken and W (dispatched next) is not part of it.
+        for _ in range(100):
+            if f"pre:{ref}" not in entry.runtime_data.outstanding:
+                break
+            await asyncio.sleep(0.05)
+        dispatch(
+            "clean",
+            {
+                f"post:{ref}": _failure("script.cleanup"),
+                "post:new": _failure("script.new"),
+            },
+        )
+        await asyncio.sleep(0.3)
+        gates["running"].set()
+        await asyncio.sleep(0.3)
+        gates["clean"].set()
+        flow_result = await asyncio.wait_for(flow, 30)
+
+    assert flow_result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.phase == "clean"
+    assert f"pre:{ref}" not in stored.outstanding
+    assert f"post:{ref}" in stored.outstanding
+    assert "post:new" in stored.outstanding
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
 
 
 async def test_fix_flow_serialized_with_save(hass: HomeAssistant) -> None:
