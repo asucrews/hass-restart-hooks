@@ -165,9 +165,29 @@ class ClearHookWarningFlow(RepairsFlow):
         """
         hass = self.hass
         store = RestartHooksStore(hass)
+        popped: list[tuple[RestartHooksData, str, Any]] = []
+        # Only a confirmed save commits: every other exit — busy, failed
+        # again, already fixed, removal, Store error, or cancellation at
+        # any await — restores the popped keys so runtime, disk and the
+        # kept issue agree again.
+        committed = False
+        try:
+            status = await self._clear_inner(store, popped)
+            committed = status == "cleared"
+        finally:
+            if not committed:
+                _restore_popped(popped)
+        return status
+
+    async def _clear_inner(
+        self,
+        store: RestartHooksStore,
+        popped: list[tuple[RestartHooksData, str, Any]],
+    ) -> str:
+        """Pop, drain, load, modify, save. See _clear_hook_failure."""
+        hass = self.hass
         cleared = False
         newer = False
-        popped: list[tuple[RestartHooksData, str, Any]] = []
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (_held, locked):
             if not locked:
                 # The lifecycle is busy (startup or shutdown in progress):
@@ -194,10 +214,8 @@ class ClearHookWarningFlow(RepairsFlow):
             await asyncio.wait(set(pending), timeout=SAVE_DRAIN_TIMEOUT)
         async with _owner_locked(hass, SAVE_DRAIN_TIMEOUT) as (owner, locked):
             if not locked:
-                # The runtime pop already happened, but the disk still
-                # holds the failure: restore the pop so runtime, disk and
+                # The outer finally restores the pop so runtime, disk and
                 # the kept issue agree, and a retry converges.
-                _restore_popped(popped)
                 return "busy"
             if _owner(hass) is not owner or owner.removed:
                 # Removal won: it already dropped the issues, and any
@@ -208,7 +226,6 @@ class ClearHookWarningFlow(RepairsFlow):
                     owner.write_lock.acquire(), SAVE_DRAIN_TIMEOUT
                 )
             except TimeoutError:
-                _restore_popped(popped)
                 return "busy"
             try:
                 generation = owner.generation
@@ -220,7 +237,6 @@ class ClearHookWarningFlow(RepairsFlow):
                         "keeping the warning",
                         exc_info=True,
                     )
-                    _restore_popped(popped)
                     return "store_error"
                 if marker is not None:
                     remaining = {}
@@ -245,7 +261,6 @@ class ClearHookWarningFlow(RepairsFlow):
                                 "keeping the warning",
                                 exc_info=True,
                             )
-                            _restore_popped(popped)
                             return "store_error"
                 if owner.removed:
                     # Removal landed during the write: drop what was just
