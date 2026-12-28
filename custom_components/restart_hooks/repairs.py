@@ -289,6 +289,19 @@ class ClearHookWarningFlow(RepairsFlow):
                     return "already_fixed"
                 if _owner(hass) is not owner or owner.generation != generation:
                     return "already_fixed"
+                # Re-check live under the same hold, after the save: a
+                # re-failure reconciled into live after the pop (its save
+                # lands after ours, superset) must keep its issue. No
+                # awaits from here to the delete, so nothing can
+                # interleave between the check and the delete.
+                for data in _live_data_objects(hass):
+                    for key, value in data.outstanding.items():
+                        if _backs_issue(
+                            hass, key, self.issue_id
+                        ) and not self._is_same_instance(value):
+                            return "failed_again"
+                if cleared:
+                    ir.async_delete_issue(hass, DOMAIN, self.issue_id)
             finally:
                 owner.write_lock.release()
         if newer:
@@ -331,7 +344,8 @@ class ClearHookWarningFlow(RepairsFlow):
             return await self._async_show_confirm()
         status = await self._clear_hook_failure()
         if status == "cleared":
-            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            # The issue was already deleted under the phase-2 lock hold,
+            # atomically with the live re-check above.
             return self.async_create_entry(data={})
         if status == "busy":
             # Keep the issue so the user can retry once the lifecycle

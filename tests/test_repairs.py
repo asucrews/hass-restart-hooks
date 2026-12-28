@@ -256,6 +256,76 @@ async def test_fix_flow_load_failure_keeps_warning(
     assert f"pre:{ref}" in stored.outstanding
 
 
+async def test_fix_flow_refailure_during_save_keeps_issue(
+    hass: HomeAssistant,
+) -> None:
+    """A re-failure landing between load and save is never wiped.
+
+    The re-failure is reconciled into live (rebind) during the flow's
+    phase-2 load; its tracked save lands after the flow's save. The
+    phase-2 live re-check must see the newer instance and abort
+    failed_again with the issue kept, on both disk and runtime.
+    """
+    from custom_components.restart_hooks.issues import reconcile_outstanding
+
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    key = f"pre:{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+    orig_load = RestartHooksStore.async_load
+    injected = False
+
+    async def load_then_refail(self):  # noqa: ANN001, ANN202, ARG001
+        nonlocal injected
+        marker = await orig_load(self)
+        if not injected:
+            injected = True
+            data = entry.runtime_data
+            # Real writer path: reconcile rebinds the live map, then a
+            # tracked save (which queues behind the locks the flow holds
+            # and lands after the flow's save).
+            data.outstanding = reconcile_outstanding(
+                data.outstanding,
+                "pre",
+                [ref],
+                [
+                    {
+                        "script": "script.cleanup",
+                        "status": "error",
+                        "error": "refailure during confirm",
+                    }
+                ],
+            )
+            hass.async_create_task(
+                _store_save(
+                    hass,
+                    data.store,
+                    _shutdown_marker(
+                        "running", dt_util.utcnow(), [], [],
+                        dict(data.outstanding), None,
+                    ),
+                )
+            )
+        return marker
+
+    with patch.object(RestartHooksStore, "async_load", load_then_refail):
+        result = await asyncio.wait_for(
+            manager.async_configure(result["flow_id"], {}), 30
+        )
+    await asyncio.sleep(0.5)
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "failed_again"
+    assert (DOMAIN, issue_id) in ir.async_get(hass).issues
+    live_at = entry.runtime_data.outstanding[key]["at"]
+    assert live_at != "2026-01-01T00:00:00+00:00"
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.outstanding[key]["at"] == live_at
+
+
 async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
     """Item 1: a save racing the confirm neither resurrects nor loses.
 
