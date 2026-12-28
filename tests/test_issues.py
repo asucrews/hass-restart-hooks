@@ -10,7 +10,9 @@ from homeassistant.helpers import issue_registry as ir
 
 from custom_components.restart_hooks.const import DOMAIN
 from custom_components.restart_hooks.issues import (
+    drop_hook_failure,
     hook_issue_id,
+    prune_outstanding,
     raise_hook_issues,
     raise_outstanding_issues,
     raise_unclean_issue,
@@ -214,6 +216,46 @@ async def test_unclean_issue_is_persistent(hass: HomeAssistant) -> None:
     assert issue is not None
     assert issue.severity is ir.IssueSeverity.WARNING
     assert issue.is_persistent
+    assert not issue.is_fixable
+
+
+async def test_outstanding_writers_rebind_never_mutate(
+    hass: HomeAssistant,
+) -> None:
+    """Every outstanding writer returns a new map (rebind invariant).
+
+    The fix-flow restore tells a newer outcome apart from the map it
+    popped from by object identity, so no writer may mutate in place —
+    including drops for disabled/deleted hooks.
+    """
+    original = {
+        "pre:abc": {
+            "script": "script.abc",
+            "status": "timeout",
+            "error": "timeout",
+            "at": "2026-01-01T00:00:00+00:00",
+        },
+    }
+
+    reconciled = reconcile_outstanding(
+        original,
+        "pre",
+        ["abc"],
+        [{"script": "script.abc", "status": "ok"}],
+    )
+    assert reconciled is not original
+    assert reconciled == {}
+    assert original["pre:abc"]["status"] == "timeout"
+
+    pruned = prune_outstanding(hass, original, [], [], set())
+    assert pruned is not original
+    assert pruned == {}
+    assert "pre:abc" in original
+
+    dropped = drop_hook_failure(hass, original, "pre", "abc", "disabled")
+    assert dropped is not original
+    assert dropped == {}
+    assert "pre:abc" in original
 
 
 async def test_sweep_keeps_just_raised_entity_id_issue(

@@ -28,12 +28,38 @@
   },
   "issues": {
     "pre_hook_failed": {
-      "title": "Pre-restart hook failed",
-      "description": "The pre-restart script {script} failed ({error}) during the shutdown at {when}. The restart still happened. Fix the script; the issue clears after its next successful run."
+      "title": "Pre-restart hook {script} failed",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Clear this pre-restart hook warning?",
+            "description": "Remove the stored failure for {script} ({error}, recorded {when}) so this warning is not raised again. Fix the underlying script — a later successful run also clears the failure. If the hook fails again, the warning comes back."
+          }
+        },
+        "abort": {
+          "already_fixed": "This failure was already cleared.",
+          "busy": "Restart Hooks is busy (startup or shutdown in progress). Try again in a moment.",
+          "failed_again": "The hook failed again while confirming; the newer failure and its warning were kept.",
+          "store_error": "Could not update the stored failures; the warning was kept. Try again."
+        }
+      }
     },
     "post_hook_failed": {
-      "title": "Post-startup hook failed",
-      "description": "The post-startup script {script} failed ({error}) at {when}. Fix the script; the issue clears after its next successful run."
+      "title": "Post-startup hook {script} failed",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Clear this post-startup hook warning?",
+            "description": "Remove the stored failure for {script} ({error}, recorded {when}) so this warning is not raised again. Fix the underlying script — a later successful run also clears the failure. If the hook fails again, the warning comes back."
+          }
+        },
+        "abort": {
+          "already_fixed": "This failure was already cleared.",
+          "busy": "Restart Hooks is busy (startup or shutdown in progress). Try again in a moment.",
+          "failed_again": "The hook failed again while confirming; the newer failure and its warning were kept.",
+          "store_error": "Could not update the stored failures; the warning was kept. Try again."
+        }
+      }
     },
     "unclean_shutdown": {
       "title": "Previous shutdown was unclean",

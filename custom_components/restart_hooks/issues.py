@@ -94,7 +94,7 @@ def raise_hook_issues(
                 hass,
                 DOMAIN,
                 issue_id,
-                is_fixable=False,
+                is_fixable=True,
                 is_persistent=False,
                 severity=IssueSeverity.WARNING,
                 translation_key=f"{hook}_hook_failed",
@@ -167,7 +167,7 @@ def raise_outstanding_issues(
             hass,
             DOMAIN,
             hook_issue_id(hass, hook, ref),
-            is_fixable=False,
+            is_fixable=True,
             is_persistent=False,
             severity=IssueSeverity.WARNING,
             translation_key=f"{hook}_hook_failed",
@@ -217,16 +217,19 @@ def drop_hook_failure(
     hook: str,
     ref: str,
     reason: str,
-) -> None:
+) -> dict[str, dict[str, Any]]:
     """Drop one hook's outstanding failure and Repairs issue (P2/P3 gate).
 
     Used when a dispatch skips a hook whose script is gone or disabled
     (``reason`` is ``"deleted"``, ``"disabled"`` or ``"removed"``): the hook
-    never ran, so nothing new is recorded. Mutates ``outstanding`` in place.
+    never ran, so nothing new is recorded. Returns a new map without the
+    key; callers must rebind ``data.outstanding`` to the result. Every
+    outstanding update (reconcile, prune, drop, migration) rebinds rather
+    than mutating in place — the fix-flow restore relies on that to tell
+    a newer outcome apart from the map it popped from.
     """
     key = f"{hook}:{ref}"
-    if key in outstanding:
-        del outstanding[key]
+    updated = {k: v for k, v in outstanding.items() if k != key}
     LOG.info(
         "Restart Hooks: skipping %s hook %s (%s)",
         hook,
@@ -234,6 +237,7 @@ def drop_hook_failure(
         reason,
     )
     async_delete_issue(hass, DOMAIN, hook_issue_id(hass, hook, ref))
+    return updated
 
 
 def sweep_stale_hook_issues(

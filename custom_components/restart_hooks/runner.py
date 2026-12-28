@@ -181,44 +181,23 @@ def _script_section_keys(conf: dict[str, Any]) -> set[str] | None:
     return keys
 
 
-async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
-    """Raw script keys from the config and every package, or None if uncertain.
+def _read_config_blocking(
+    config_path: str, config_dir: str
+) -> tuple[dict[str, Any], dict[str, Any], set[str]] | None:
+    """Load the raw config and gather script keys off the event loop (D21).
 
-    Positive proof for deletion (D16): the ``script`` domain must be set up
-    in this session and a clean read must yield a NON-EMPTY key set that
-    lacks the key. Returns None when the config cannot be read (missing
-    file, parse error, loader failure), when any package fails to load or
-    merge, when a present ``homeassistant:``, ``packages:``, package-body
-    or ``script`` section is not a mapping (only a missing key means
-    "none"), when a script body is not a mapping, when the ``homeassistant:``
-    section fails HA's own core config schema, when the domain is not set
-    up, when the key set is empty, or for any other structural surprise —
-    callers must treat the script as transient then, never deleted. Reads with HA's own YAML loader (executor offload, ``!include``
-    support), enumerates sections with HA's own ``config_per_platform``
-    helper (so labeled ``script <label>`` sections count), and gathers keys
-    from the main config and every raw package BEFORE merging (merging can
-    drop falsy values, and a merge error invalidates the whole picture). A
-    package load or merge error is detected by running HA's own
-    ``merge_packages_config`` on the raw config with an error-flagging
-    callback — the same merge HA runs, so what it accepts or rejects is
-    exactly what HA accepts or rejects. Never call this from the shutdown
-    pre-hook job (Stage 1 time budget): at shutdown a missing service is
-    skip-and-keep without proof.
+    File I/O, YAML parsing, section enumeration and core-schema validation
+    are all synchronous, so they run here in the executor. Returns the raw
+    config, the packages mapping and the key set, or None when uncertain.
     """
-    from homeassistant import config as hass_config
-    from homeassistant.config import load_yaml_config_file, merge_packages_config
+    from homeassistant.config import load_yaml_config_file
     from homeassistant.const import CONF_PACKAGES
     from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN
     from homeassistant.core_config import CORE_CONFIG_SCHEMA
     from homeassistant.util.yaml.loader import Secrets
 
     try:
-        raw = await hass.loop.run_in_executor(
-            None,
-            load_yaml_config_file,
-            hass.config.path(hass_config.YAML_CONFIG_FILE),
-            Secrets(Path(hass.config.config_dir)),
-        )
+        raw = load_yaml_config_file(config_path, Secrets(Path(config_dir)))
     except Exception:  # noqa: BLE001 - any loader failure means uncertain
         LOG.debug("Restart Hooks: could not read the raw configuration")
         return None
@@ -242,7 +221,7 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
         # key read goes empty or partial. Validate with HA's own core
         # schema (in the executor) so such configs never prune.
         try:
-            await hass.loop.run_in_executor(None, CORE_CONFIG_SCHEMA, core)
+            CORE_CONFIG_SCHEMA(core)
         except Exception:  # noqa: BLE001 - invalid core section, keep
             LOG.debug("Restart Hooks: homeassistant section is invalid")
             return None
@@ -260,6 +239,51 @@ async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
         if package_keys is None:
             return None
         keys |= package_keys
+    return raw, packages, keys
+
+
+async def _async_script_config_keys(hass: HomeAssistant) -> set[str] | None:
+    """Raw script keys from the config and every package, or None if uncertain.
+
+    Positive proof for deletion (D16): the ``script`` domain must be set up
+    in this session and a clean read must yield a NON-EMPTY key set that
+    lacks the key. Returns None when the config cannot be read (missing
+    file, parse error, loader failure), when any package fails to load or
+    merge, when a present ``homeassistant:``, ``packages:``, package-body
+    or ``script`` section is not a mapping (only a missing key means
+    "none"), when a script body is not a mapping, when the ``homeassistant:``
+    section fails HA's own core config schema, when the domain is not set
+    up, when the key set is empty, or for any other structural surprise —
+    callers must treat the script as transient then, never deleted. The
+    whole synchronous read (YAML load, section walk, schema validation)
+    runs in the executor (D21); only the package merge stays on the loop,
+    because it is a coroutine that awaits integration loading
+    (requirements, components, platforms). It also enumerates sections with
+    HA's own ``extract_domain_configs`` helper (so labeled ``script <label>``
+    sections count), and gathers keys from the main config and every raw
+    package BEFORE merging (merging can drop falsy values, and a merge
+    error invalidates the whole picture). A package load or merge error is
+    detected by running HA's own ``merge_packages_config`` on the raw
+    config with an error-flagging callback — the same merge HA runs, so
+    what it accepts or rejects is exactly what HA accepts or rejects.
+    Never call this from the shutdown pre-hook job (Stage 1 time budget):
+    at shutdown a missing service is skip-and-keep without proof.
+    """
+    from homeassistant import config as hass_config
+    from homeassistant.config import merge_packages_config
+
+    try:
+        read = await hass.async_add_executor_job(
+            _read_config_blocking,
+            hass.config.path(hass_config.YAML_CONFIG_FILE),
+            hass.config.config_dir,
+        )
+    except Exception:  # noqa: BLE001 - executor failure means uncertain
+        LOG.debug("Restart Hooks: config read failed")
+        return None
+    if read is None:
+        return None
+    raw, packages, keys = read
     if "script" not in hass.config.components or not keys:
         # Config-based deletion proof needs a live domain AND a non-empty
         # key set. A failed or never-loaded domain, or an empty read

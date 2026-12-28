@@ -105,7 +105,10 @@ Status: released (install the current release via HACS). See
   integration does not re-run the startup sequence: the last
   reason stands.
 - **Repairs issues**: one warning issue per failed hook, cleared only when
-  that hook next succeeds. Issue ids use the stable entity registry id, so
+  that hook next succeeds — or when you clear it with the issue's fix flow,
+  which removes the stored failure. Fix flows are deliberately one-way:
+  clearing a warning deletes the stored failure, and it comes back only if
+  the hook fails again. Issue ids use the stable entity registry id, so
   renames keep the same issue and a later success clears it; leftovers from
   earlier versions are removed at startup. Outstanding failures are kept in
   Home Assistant storage, not just in the issue registry (integration issues
@@ -123,6 +126,12 @@ Status: released (install the current release via HACS). See
   which you dismiss. The deletion proof re-runs Home Assistant's own package
   merge on the event loop to detect invalid packages; that merge can load
   integrations and their requirements, just as it does at every startup.
+- **Limits**: a hook that disables, unloads or removes the Restart Hooks
+  integration stops the run there — later hooks in that run are skipped
+  (logged, never run), since their dispatcher is gone with the entry.
+  Disabling or removing the integration mid-run is unusual; this just
+  documents what happens. (Calling restart/stop from a hook is a separate,
+  always-wrong case — see Configuration.)
 
 ## Entities
 
