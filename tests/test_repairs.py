@@ -326,6 +326,47 @@ async def test_fix_flow_refailure_during_save_keeps_issue(
     assert stored.outstanding[key]["at"] == live_at
 
 
+async def test_fix_flow_disk_newer_keeps_issue(
+    hass: HomeAssistant,
+) -> None:
+    """A disk-newer failed_again keeps the issue (no delete on that path).
+
+    Live holds the opened instance (popped), the disk holds a newer one:
+    the flow must abort failed_again with the issue kept. The popped old
+    instance is restored to live (nothing newer lives there to keep).
+    """
+    from dataclasses import replace as _replace
+
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    key = f"pre:{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+    data = entry.runtime_data
+    old_at = data.outstanding[key]["at"]
+    new_at = "2026-02-02T00:00:00+00:00"
+    marker = await RestartHooksStore(hass).async_load()
+    assert marker is not None
+    newer = dict(marker.outstanding)
+    newer[key] = {**_failure("script.cleanup"), "at": new_at}
+    await RestartHooksStore(hass).async_save(
+        _replace(marker, outstanding=newer)
+    )
+
+    result = await asyncio.wait_for(
+        manager.async_configure(result["flow_id"], {}), 30
+    )
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "failed_again"
+    assert (DOMAIN, issue_id) in ir.async_get(hass).issues
+    assert data.outstanding[key]["at"] == old_at
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert stored.outstanding[key]["at"] == new_at
+
+
 async def test_fix_flow_race_with_concurrent_save(hass: HomeAssistant) -> None:
     """Item 1: a save racing the confirm neither resurrects nor loses.
 

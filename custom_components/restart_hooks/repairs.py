@@ -315,6 +315,11 @@ class ClearHookWarningFlow(RepairsFlow):
                             hass, key, self.issue_id
                         ) and not self._is_same_instance(value):
                             return "failed_again"
+                if newer:
+                    # Disk (or phase 1) holds a newer instance: keep it
+                    # and its issue. The delete below runs only on the
+                    # path that returns cleared.
+                    return "failed_again"
                 if cleared:
                     ir.async_delete_issue(hass, DOMAIN, self.issue_id)
             finally:
