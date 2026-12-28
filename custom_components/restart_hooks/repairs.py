@@ -36,15 +36,26 @@ def _backs_issue(hass: HomeAssistant, key: str, issue_id: str) -> bool:
     return hook in ("pre", "post") and hook_issue_id(hass, hook, ref) == issue_id
 
 
-def _restore_popped(popped: list[tuple[RestartHooksData, str, Any]]) -> None:
+def _restore_popped(
+    popped: list[tuple[RestartHooksData, dict[str, Any], str, Any]],
+) -> None:
     """Put back failures popped for a confirm that did not go through.
 
     A busy abort must leave runtime exactly as it found it: a later save
     built from runtime would otherwise drop a failure the disk (and the
-    kept issue) still reports. setdefault keeps a newer concurrent value.
+    kept issue) still reports. Two guards keep the restore from
+    resurrecting a newer outcome recorded while the confirm was open:
+
+    - success, failure, prune and migration updates all rebind
+      ``data.outstanding`` to a new map (reconcile/prune return new
+      dicts); only this flow ever pops in place. If the live map is no
+      longer the one popped from, a newer outcome already replaced it and
+      the restore is skipped.
+    - setdefault never clobbers a re-failure recorded after the pop.
     """
-    for data, key, value in popped:
-        data.outstanding.setdefault(key, value)
+    for data, live, key, value in popped:
+        if data.outstanding is live:
+            live.setdefault(key, value)
 
 
 def _live_data_objects(hass: HomeAssistant) -> list[RestartHooksData]:
@@ -165,7 +176,7 @@ class ClearHookWarningFlow(RepairsFlow):
         """
         hass = self.hass
         store = RestartHooksStore(hass)
-        popped: list[tuple[RestartHooksData, str, Any]] = []
+        popped: list[tuple[RestartHooksData, dict[str, Any], str, Any]] = []
         # Only a confirmed save commits: every other exit — busy, failed
         # again, already fixed, removal, Store error, or cancellation at
         # any await — restores the popped keys so runtime, disk and the
@@ -182,7 +193,7 @@ class ClearHookWarningFlow(RepairsFlow):
     async def _clear_inner(
         self,
         store: RestartHooksStore,
-        popped: list[tuple[RestartHooksData, str, Any]],
+        popped: list[tuple[RestartHooksData, dict[str, Any], str, Any]],
     ) -> str:
         """Pop, drain, load, modify, save. See _clear_hook_failure."""
         hass = self.hass
@@ -194,9 +205,10 @@ class ClearHookWarningFlow(RepairsFlow):
                 # abort and let the user retry rather than race it.
                 return "busy"
             for data in _live_data_objects(hass):
+                live = data.outstanding
                 for key, value in [
                     (key, value)
-                    for key, value in data.outstanding.items()
+                    for key, value in live.items()
                     if _backs_issue(hass, key, self.issue_id)
                 ]:
                     if not self._is_same_instance(value):
@@ -204,7 +216,7 @@ class ClearHookWarningFlow(RepairsFlow):
                         # newer instance is live. Leave it alone.
                         newer = True
                         continue
-                    popped.append((data, key, data.outstanding.pop(key)))
+                    popped.append((data, live, key, live.pop(key)))
                     cleared = True
         owner = _owner(hass)
         pending = [

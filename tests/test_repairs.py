@@ -470,6 +470,72 @@ async def test_fix_flow_cancel_during_drain_restores_pop(
     assert f"pre:{ref}" in stored.outstanding
 
 
+async def test_fix_flow_busy_does_not_resurrect_succeeded_hook(
+    hass: HomeAssistant,
+) -> None:
+    """A success recorded during the confirm stays cleared.
+
+    The success path rebinds data.outstanding to a new map without the
+    key; the busy restore must skip the stale map instead of putting the
+    popped failure back. A retry then finds nothing and drops the issue.
+    """
+    entry, ref = await _seed_failure(hass)
+    issue_id = f"pre_{ref}"
+    manager = await _flow_manager(hass)
+
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.FORM
+
+    owner = _owner(hass)
+    stuck = asyncio.ensure_future(asyncio.sleep(60))
+    owner.inflight_writes.add(stuck)
+    flow = asyncio.ensure_future(manager.async_configure(result["flow_id"], {}))
+    try:
+        for _ in range(100):
+            if f"pre:{ref}" not in entry.runtime_data.outstanding:
+                break
+            await asyncio.sleep(0.05)
+        assert f"pre:{ref}" not in entry.runtime_data.outstanding
+        # The hook succeeds while the confirm drains: rebind without the
+        # key (as reconcile does) and persist at once.
+        data = entry.runtime_data
+        data.outstanding = {
+            key: value
+            for key, value in data.outstanding.items()
+            if key != f"pre:{ref}"
+        }
+        await _store_save(
+            hass,
+            data.store,
+            _shutdown_marker(
+                "running", dt_util.utcnow(), [], [], dict(data.outstanding),
+                None,
+            ),
+        )
+        await owner.lock.acquire()
+        result = await asyncio.wait_for(flow, 30)
+    finally:
+        if owner.lock.locked():
+            owner.lock.release()
+        stuck.cancel()
+        owner.inflight_writes.discard(stuck)
+        with suppress(asyncio.CancelledError):
+            await stuck
+
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "busy"
+    assert f"pre:{ref}" not in entry.runtime_data.outstanding
+    stored = await RestartHooksStore(hass).async_load()
+    assert stored is not None
+    assert f"pre:{ref}" not in stored.outstanding
+
+    # Nothing backs the issue any more: a retry drops it.
+    result = await manager.async_init(DOMAIN, context={"issue_id": issue_id})
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "already_fixed"
+    assert (DOMAIN, issue_id) not in ir.async_get(hass).issues
+
+
 async def test_fix_flow_busy_when_lock_held(hass: HomeAssistant) -> None:
     """Item 4: a held lifecycle lock aborts the confirm instead of racing.
 
